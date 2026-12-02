@@ -1,0 +1,118 @@
+# Kuvion API — бэкенд каталога фильмов, сериалов, аниме и манги
+
+Python-бэкенд для фронтенда [kuvion.github.io](https://github.com/Kuvion/kuvion.github.io):
+PostgreSQL-каталог, склейка ID между источниками (Кинопоиск / Shikimori /
+Kodik / Anilibria), плееры, аккаунты, «Мой список», комментарии и подборки.
+
+## Стек
+
+- **Python 3.11+**, FastAPI, SQLAlchemy 2 (async), httpx
+- **PostgreSQL 16** — основная БД (SQLite — только для тестов)
+- JWT (access + refresh), bcrypt (+ проверка старых паролей при входе)
+- pytest: 32 теста — логика, провайдеры, импортёр, полный smoke API
+
+## Быстрый старт (Windows / Linux)
+
+### 1. PostgreSQL
+
+```bat
+docker compose up -d
+```
+
+Поднимет PostgreSQL 16 на `localhost:5432` (база `kuvion`, пользователь
+`kuvion` / пароль `kuvion`). Или используйте свой PostgreSQL — пропишите
+строку подключения в `.env`.
+
+### 2. Зависимости и конфиг
+
+```bat
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+copy .env.example .env
+```
+
+Минимум для старта: `DATABASE_URL` и `SECRET_KEY`. Ключи Kinopoisk — по
+желанию (пул через запятую), **токен Kodik не нужен** — добывается
+автоматически, Shikimori работает без ключей.
+
+### 3. Запуск
+
+```bat
+.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Таблицы создаются автоматически при старте. Документация Swagger:
+`http://127.0.0.1:8000/api/docs`.
+
+Постоянно, с публичным URL (Cloudflare quick-tunnel) и авто-публикацией
+адреса в `api-url.json` репозитория фронта:
+
+```bat
+.venv\Scripts\python scripts\launcher.py
+```
+
+Нужен `cloudflared` в PATH и `GITHUB_TOKEN` в `.env` (право записи в
+репозиторий фронта). Лаунчер перезапускает туннель при падении и обновляет
+`api-url.json`.
+
+## Импорт старой базы
+
+Полный чеклист с контрольными цифрами —
+[docs/MIGRATION_CHECKLIST.md](docs/MIGRATION_CHECKLIST.md). Коротко:
+
+```bat
+set DATABASE_URL=postgresql+asyncpg://kuvion:kuvion@localhost:5432/kuvion
+.venv\Scripts\python -m scripts.import_legacy --db "F:\сайт\anime-site\catalog.db" ^
+    --cache-db "F:\сайт\anime-site\cache.db" --with-staff
+.venv\Scripts\python -m scripts.import_users --cache-db "F:\сайт\anime-site\cache.db"
+```
+
+Старые ключи (`kp:258621`) сохраняются как `titles.slug` — ссылки, избранное
+и история не ломаются. Kodik-ссылки становятся плеерами, Anilibria — HLS.
+
+## Тесты
+
+```bat
+.venv\Scripts\pip install pytest pytest-asyncio
+.venv\Scripts\python -m pytest tests -q
+```
+
+Все тесты идут на SQLite без внешних сервисов (32 теста: смоук всего API,
+сервисы склейки/нормализации, парсеры ответов провайдеров, импортёр).
+
+## Структура
+
+```
+app/
+  main.py            точка входа (CORS, роутеры, жизненный цикл)
+  core/              конфиг .env, БД, ошибки, JWT/пароли, пагинация, модули
+  models/            SQLAlchemy: catalog, players, social, users, manga
+  services/          normalize (типы/названия), identity (ключи), merge (склейка)
+  providers/         Shikimori (REST+GraphQL), Kinopoisk (пул ключей),
+                     Kodik (авто-токен, прокси), AniLiberty v1
+  modules/           роутеры: auth, users, catalog, players, spaces, mylist,
+                     comments, collections, manga, plus
+scripts/             launcher (uvicorn + туннель + api-url.json),
+                     import_legacy, import_users
+tools/               анализ старой БД и проба источников (уже выполнено)
+docs/                ARCHITECTURE, API, MIGRATION_CHECKLIST, agent-extraction
+tests/               pytest
+```
+
+## Контракт фронтенда
+
+Фронт читает данные «пространствами» (`KuvionData.api.home()` и т.д.).
+Модуль `spaces` отдаёт те же структуры с реальными данными:
+`GET /api/v1/spaces/home|catalog|title|manga|person|…`. Когда бэкенд готов,
+фронт заменяет тела методов `api.*` на `fetch` — без правки страниц.
+Подробности и все эндпоинты: [docs/API.md](docs/API.md),
+устройство и решения: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Внешние API
+
+| Источник | Назначение | Ключ | Примечание |
+|---|---|---|---|
+| Shikimori | аниме-каталог, франшизы (приоритетный) | не нужен (User-Agent) | ~5 р/с, GraphQL пачками по 10 |
+| Kinopoisk Unofficial | фильмы/сериалы/люди | `X-API-KEY`, пул | ротация при 402/429 |
+| Kodik | плеер-iframe + метаданные | авто (можно свой) | при гео-блоке — `KODIK_PROXY` |
+| AniLiberty | HLS-потоки Anilibria | не нужен | v3 мертва, используем v1 |

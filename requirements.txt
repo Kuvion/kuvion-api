@@ -1,0 +1,17 @@
+# Зависимости kuvion-api (зеркалит pyproject.toml).
+# Установка: pip install -r requirements.txt
+
+fastapi>=0.110
+uvicorn[standard]>=0.29
+sqlalchemy[asyncio]>=2.0.30
+asyncpg>=0.29            # прод: PostgreSQL
+aiosqlite>=0.20          # тесты/smoke: SQLite (не для прод-данных)
+pydantic[email]>=2.6
+pydantic-settings>=2.2
+pyjwt>=2.8
+bcrypt>=4.1
+httpx>=0.27
+
+# --- разработка/тесты ---
+pytest>=8
+pytest-asyncio>=0.23

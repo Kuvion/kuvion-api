@@ -1,0 +1,122 @@
+# API kuvion-api
+
+База: `/api/v1`. Ошибки — единый формат `{"error": {"code", "message"}}`.
+Авторизация: `Authorization: Bearer <accessToken>` (см. /auth/*).
+Interactive-документация: `/api/docs` (Swagger).
+
+## Системные
+
+| Метод | Путь | Описание |
+|---|---|---|
+| GET | `/health` | статус + версия |
+| GET | `/config` | фиче-флаги для фронта (что включено) |
+
+## Spaces — контракт фронтенда (kuvion-data.js)
+
+Каждый эндпоинт возвращает «пространство» — структуру, один-в-один
+повторяющую соответствующее пространство демо-базы фронтенда
+(`assets/kuvion-data.js`). Карточка тайтла:
+
+```json
+{
+  "id": "12", "title": "Атака титанов", "alt": "Shingeki no Kyojin",
+  "year": 2013, "type": "Аниме", "kind": "anime",
+  "genres": ["Экшен", "Драма"], "rating": 9.0,
+  "poster": "https://…", "wide": "https://…", "wideList": ["…"],
+  "isNew": false, "ongoing": false, "pop": 90, "added": "2026-12-02",
+  "desc": "…", "country": ["Япония"], "status": "watching"
+}
+```
+
+| Метод | Путь | Параметры | Возвращает |
+|---|---|---|---|
+| GET | `/spaces/home` | — | `{status, titles{}, hero[], cont[], rows{trend, anime, new}}`; `cont` — «продолжить просмотр» (для авторизованных) |
+| GET | `/spaces/catalog` | `limit` (1–200, по умолч. 60) | `{status, titles{}}` |
+| GET | `/spaces/title` | `id` — title_id или slug (`kp:77044`) | `{status, titles{}, tp, stills[], chars[], castPeople[], chronology[], seasons[], similar[], popular[]}` |
+| GET | `/spaces/manga` | — | `{now, status, statusFull, titles{}}` (карточки манги) |
+| GET | `/spaces/person` | `id`, `mode=seiyuu|people` | `{status, titles{}, persons{...}}` |
+| GET | `/spaces/mylist` | — (авторизация) | `{status, titles{}}` — карточки со `status` |
+| GET | `/spaces/colls` | — | `{key, posters{}, demo[], seed[]}` |
+| GET | `/spaces/collections` | — | публичные подборки |
+| GET | `/spaces/collnew` | — (авторизация) | свои подборки (редактор) |
+| GET | `/spaces/schedule` | — | `{status, titles{}, grid[{wd, day, items[]}]}` |
+| GET | `/spaces/search` | `q` | `{status, titles{}, persons{}, query}` |
+| GET | `/spaces/notifs` | — (авторизация) | уведомления |
+| GET | `/spaces/profile` | — (авторизация) | профиль + статистика |
+| GET | `/spaces/settings` | — (авторизация) | настройки |
+| GET | `/spaces/plus` | — | тарифы + статус подписки |
+
+`status` — словарь подписей статусов (`{"watching": "Смотрю", …}`),
+как в демо-базе; в манге — «Читаю/Прочитано/…».
+
+## Каталог
+
+| Метод | Путь | Описание |
+|---|---|---|
+| GET | `/titles` | список с фильтрами: `kind` (film,serial,anime,cartoon — через запятую), `genre`, `exclude_genre`, `country`, `era` (2020/2010/2000/old), `rating_min`, `rating_low`, `status`, `year`, `q`, `sort` (pop,rating,new,year,alpha), `franchise`, `random_pick`, `page`, `limit` |
+| GET | `/titles/random` | случайная карточка (`kind` опционально) |
+| GET | `/titles/{id}` | полная карточка: + wideList, stills, ratings, externalIds, сезоны, статус/прогресс пользователя |
+| GET | `/titles/{id}/chronology` | таймлайн франшизы `[{t, kind, current}]` |
+| GET | `/titles/{id}/similar` | похожие |
+| GET | `/titles/{id}/seasons` | `[{n, year, tag, count, titles[]}]` — названия серий |
+| GET | `/titles/{id}/people` | `{chars[], castPeople[]}` |
+| GET | `/titles/by-external/{source}/{value}` | резолв по внешнему ID (kinopoisk, shikimori, imdb, …) |
+| GET | `/titles/by-key/{key}` | резолв по любому ключу: числовой id, старый canonical_id (`kp:258621`, `title:западня:1950`), название |
+| GET | `/search?q=` | единый поиск: названия, внешние ID (в т.ч. ссылки Кинопоиска/Shikimori), персоны, подборки |
+| GET | `/genres`, `/countries` | справочники с количеством |
+| GET | `/schedule` | сетка недели |
+| GET | `/home` | hero + ряды (аналог /spaces/home, но списками) |
+| GET | `/persons/{id}` | персона + фильмография |
+
+## Плееры
+
+| Метод | Путь | Описание |
+|---|---|---|
+| GET | `/players/sources` | реестр источников (приоритет, native/fallback, caps) |
+| GET | `/titles/{id}/players` | доступные источники тайтла: сезоны, озвучки (авторизация) |
+| POST | `/players/resolve` | `{title_id, source, season?, episode?, voice?}` → `{kind: iframe|hls, url, voice}`; для Anilibria m3u8 запрашивается на лету |
+| GET | `/players/anilibria/{release_id}/{episode}?quality=fhd|hd|sd` | прямой HLS серии |
+| GET/PUT | `/players/progress/{title_id}` | «вы остановились»: source, season, ep, voice, pct |
+
+## Аккаунты
+
+| Метод | Путь | Описание |
+|---|---|---|
+| POST | `/auth/register` | `{email, password, handle}` → accessToken + refreshToken |
+| POST | `/auth/login` | `{email, password}` — email **или ник**; старые пароли (из cache.db) проверяются легаси-алгоритмами и перехэшируются |
+| POST | `/auth/refresh` | ротация refresh-токена |
+| POST | `/auth/logout` | отзыв refresh-токена |
+| GET | `/auth/google/start`, `/auth/google/callback` | OAuth (нужны GOOGLE_CLIENT_ID/SECRET + PUBLIC_API_URL) |
+| GET | `/users/me` | профиль |
+| PATCH | `/users/me` | правка профиля |
+| GET/PUT | `/users/me/settings` | настройки фронта |
+| GET | `/users/me/notifications` | уведомления |
+
+## Мой список, комментарии, подборки, манга, plus
+
+| Метод | Путь | Описание |
+|---|---|---|
+| GET | `/mylist?status=&fav=` | список с фильтрами |
+| GET | `/mylist/summary` | счётчики по статусам |
+| PUT/DELETE | `/mylist/{title_id}` | `{status, score?, episodes?, fav?, added?}` |
+| GET/POST | `/comments/{kind}/{target_id}` | комментарии (kind: title/manga/collection/person/profile); один уровень вложенности, лайки, жалобы, спойлеры |
+| GET/POST | `/collections` | подборки (публичные/личные) |
+| PATCH/DELETE | `/collections/{id}` | правка |
+| POST/DELETE | `/collections/{id}/items/{title_id}` | состав |
+| GET | `/manga` | каталог манги (kind: manga/manhwa/manhua) |
+| GET | `/manga/{id}` | карточка манги |
+| PUT | `/manga/{id}/status` | статус чтения |
+| GET | `/manga/my/list` | своя мангалист |
+| GET | `/plus/plans`, `/plus/me` | тарифы Kuvion+ |
+
+## api-url.json
+
+Лаунчер публикует в репозиторий фронта файл:
+
+```json
+{"apiUrl": "https://xxx.trycloudflare.com", "updatedAt": "2026-12-02T12:00:00+00:00", "version": 1}
+```
+
+Фронт при старте читает его от корня своего origin и шлёт все запросы на
+`apiUrl`. Публикация — GitHub Contents API, токен с правом записи в
+`Kuvion/kuvion.github.io` в `.env` (`GITHUB_TOKEN`).

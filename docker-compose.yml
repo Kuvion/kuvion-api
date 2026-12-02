@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: kuvion-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kuvion
+      POSTGRES_PASSWORD: kuvion
+      POSTGRES_DB: kuvion
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - kuvion-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kuvion -d kuvion"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  kuvion-pgdata:

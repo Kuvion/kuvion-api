@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Секреты и окружение
+.env
+.env.*
+!.env.example
+
+# Базы данных
+*.db
+*.db-journal
+*.sqlite3
+
+# Служебное
+.DS_Store
+Thumbs.db
+*.log
+api-url.local.json
+.pgtest/
+
+# IDE
+.idea/
+.vscode/

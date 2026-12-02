@@ -1,0 +1,503 @@
+"""Модуль catalog (ядро): тайтлы, фильтры каталога, хронология франшиз,
+сезоны/серии, персоны, поиск, расписание, главная, resolve по внешним ID.
+
+Формат карточки соответствует демо-слою фронта (kuvion-data.js):
+  {id, title, alt, year, type, kind, genres[], rating, poster, wide, isNew, ongoing, pop, added, desc}
+"""
+import random
+
+from fastapi import APIRouter
+from pydantic import BaseModel
+from sqlalchemy import String, and_, asc, desc, func, or_, select
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import DbDep, OptionalUser
+from app.core.errors import ApiError
+from app.core.pagination import Page
+from app.models.catalog import (
+    Country, Episode, ExternalId, Franchise, Genre, Person, Role, ScheduleSlot,
+    Season, SimilarTitle, Title, TitleCountry, TitleGenre,
+)
+from app.models.players import WatchProgress
+from app.models.social import Collection, ListStatus
+
+router = APIRouter(tags=["catalog"])
+
+KIND_RU = {"film": "Фильм", "serial": "Сериал", "anime": "Аниме", "cartoon": "Мультфильм"}
+
+
+# ---------- карточки ----------
+
+def _rating(t: Title) -> float | None:
+    if t.rating is not None:
+        return t.rating
+    r = (t.extra or {}).get("ratings") or {}
+    return r.get("primary") or r.get("kp") or r.get("shikimori")
+
+
+def title_card(t: Title) -> dict:
+    wide = (t.wide_urls or [])
+    return {
+        "id": t.id,
+        "title": t.name_ru,
+        "alt": t.name_orig,
+        "year": t.year,
+        "type": KIND_RU.get(t.kind, t.kind),
+        "kind": t.kind,
+        "genres": [g.name_ru for g in t.genres],
+        "country": [c.name_ru for c in t.countries],
+        "rating": _rating(t),
+        "poster": t.poster_url,
+        "wide": wide[0] if wide else None,
+        "isNew": t.is_new,
+        "ongoing": t.release_status == "ongoing",
+        "pop": t.popularity,
+        "added": t.created_at.date().isoformat() if t.created_at else None,
+        "desc": t.description,
+    }
+
+
+def title_full(t: Title, status: dict | None = None, progress: dict | None = None) -> dict:
+    wide = t.wide_urls or []
+    ratings = (t.extra or {}).get("ratings") or {}
+    ext = {e.source: e.value for e in t.external}
+    return {
+        **title_card(t),
+        "wide": wide[0] if wide else None,
+        "wideList": wide,
+        "stills": t.stills or [],
+        "trailer": t.trailer_url,
+        "ratings": ratings,
+        "externalIds": {"kp": ext.get("kinopoisk"), "shiki": ext.get("shikimori"),
+                        "imdb": ext.get("imdb"), "anilibria": ext.get("anilibria"),
+                        "kodik": ext.get("kodik")},
+        "age": t.age_rating,
+        "duration": t.duration_min,
+        "endYear": t.end_year,
+        "seasonNumber": t.season_number,     # аниме: номер сезона во франшизе
+        "franchiseId": t.franchise_id,
+        "status": status,                     # статус пользователя (mylist)
+        "progress": progress,                 # «вы остановились»
+    }
+
+
+async def _user_status(db, user, title_id: int) -> dict | None:
+    if user is None:
+        return None
+    row = await db.get(ListStatus, {"user_id": user.id, "title_id": title_id})
+    if not row:
+        return None
+    return {"status": row.status, "score": row.score, "episodes": row.episodes_watched,
+            "fav": row.favorite, "added": row.added_at.isoformat() if row.added_at else None}
+
+
+async def _user_progress(db, user, title_id: int) -> dict | None:
+    if user is None:
+        return None
+    row = await db.get(WatchProgress, {"user_id": user.id, "title_id": title_id})
+    if not row:
+        return None
+    return {"src": row.source_id, "season": row.season, "ep": row.episode,
+            "voice": row.voice, "pct": round(row.position_pct, 3)}
+
+
+# ---------- список тайтлов (каталог) ----------
+
+@router.get("/titles")
+async def list_titles(
+    db: DbDep, user: OptionalUser,
+    page: int = 1, limit: int = 24,
+    kind: str = "", genre: str = "", exclude_genre: str = "",
+    country: str = "", exclude_country: str = "",
+    era: str = "", rating_min: int | None = None, rating_low: bool = False,
+    status: str = "", q: str = "", sort: str = "pop",
+    franchise: int | None = None, random_pick: int | None = None,
+):
+    """Фильтры каталога. kind: film|serial|anime|cartoon (через запятую).
+    era: 2020|2010|2000|old. sort: pop|rating|new|year|alpha."""
+    pg = Page(page, limit)
+    conds = []
+
+    if kind:
+        kinds = [k.strip() for k in kind.split(",") if k.strip() in KIND_RU]
+        if kinds:
+            conds.append(Title.kind.in_(kinds))
+    if genre:
+        names = [g.strip().lower() for g in genre.split(",") if g.strip()]
+        conds.append(Title.id.in_(select(TitleGenre.title_id).where(
+            func.lower(Genre.name_ru).in_(names) | func.lower(Genre.slug).in_(names)
+        ).join(Genre, Genre.id == TitleGenre.genre_id)))
+    if exclude_genre:
+        names = [g.strip().lower() for g in exclude_genre.split(",") if g.strip()]
+        conds.append(~Title.id.in_(select(TitleGenre.title_id).where(
+            func.lower(Genre.name_ru).in_(names)
+        ).join(Genre, Genre.id == TitleGenre.genre_id)))
+    if country:
+        names = [c.strip().lower() for c in country.split(",") if c.strip()]
+        conds.append(Title.id.in_(select(TitleCountry.title_id).where(
+            func.lower(Country.name_ru).in_(names)
+        ).join(Country, Country.id == TitleCountry.country_id)))
+    if exclude_country:
+        names = [c.strip().lower() for c in exclude_country.split(",") if c.strip()]
+        conds.append(~Title.id.in_(select(TitleCountry.title_id).where(
+            func.lower(Country.name_ru).in_(names)
+        ).join(Country, Country.id == TitleCountry.country_id)))
+
+    if era:
+        if era == "old":
+            conds.append(or_(Title.year < 2000, Title.year.is_(None)))
+        else:
+            conds.append(Title.year >= int(era))
+            upper = int(era) + 10
+            conds.append(Title.year < upper)
+    if rating_min:
+        conds.append(Title.rating >= rating_min)
+    if rating_low:
+        conds.append(or_(Title.rating < 7, Title.rating.is_(None)))
+    if status == "ongoing":
+        conds.append(Title.release_status == "ongoing")
+    elif status == "done":
+        conds.append(Title.release_status == "done")
+    if franchise:
+        conds.append(Title.franchise_id == franchise)
+    if q:
+        like = f"%{q.strip().lower()}%"
+        conds.append(or_(
+            func.lower(Title.name_ru).like(like),
+            func.lower(func.coalesce(Title.name_orig, "")).like(like),
+        ))
+
+    order = {
+        "pop": desc(Title.popularity),
+        "rating": desc(Title.rating),
+        "new": desc(Title.created_at),
+        "year": desc(Title.year),
+        "alpha": asc(func.lower(Title.name_ru)),
+    }[sort if sort in ("pop", "rating", "new", "year", "alpha") else "pop"]
+
+    stmt = select(Title).where(*conds) if conds else select(Title)
+    total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
+    rows = await db.scalars(stmt.order_by(order).offset(pg.offset).limit(pg.limit))
+    items = [title_card(t) for t in rows]
+    if random_pick:
+        rnd = await db.scalars(stmt.order_by(func.random()).limit(random_pick))
+        return {"items": [title_card(t) for t in rnd]}
+    return {"items": items, "meta": pg.meta(total or 0)}
+
+
+@router.get("/titles/random")
+async def random_title(db: DbDep, kind: str = ""):
+    conds = [Title.kind == kind] if kind in KIND_RU else []
+    row = await db.scalar(select(Title).where(*conds).order_by(func.random()).limit(1)) if conds \
+        else await db.scalar(select(Title).order_by(func.random()).limit(1))
+    if not row:
+        raise ApiError("not_found", "Тайтлы не загружены", 404)
+    return title_card(row)
+
+
+# ---------- один тайтл ----------
+
+async def _load_title(db, title_id: int) -> Title:
+    t = await db.scalar(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(Title.id == title_id)
+    )
+    if not t:
+        raise ApiError("not_found", "Тайтл не найден", 404)
+    return t
+
+
+@router.get("/titles/{title_id}")
+async def get_title(title_id: int, db: DbDep, user: OptionalUser):
+    t = await _load_title(db, title_id)
+    return title_full(
+        t,
+        status=await _user_status(db, user, t.id),
+        progress=await _user_progress(db, user, t.id),
+    )
+
+
+@router.get("/titles/{title_id}/chronology")
+async def chronology(title_id: int, db: DbDep):
+    """Хронология франшизы: [{t: карточка, kind: «Сезон 1»|«OVA»|«Фильм», current: bool}]"""
+    t = await _load_title(db, title_id)
+    if not t.franchise_id:
+        return {"franchise": None, "items": []}
+    rows = await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres))
+        .where(Title.franchise_id == t.franchise_id)
+        .order_by(asc(Title.timeline_position), asc(Title.season_number))
+    )
+    items = []
+    for row in rows:
+        items.append({
+            "t": title_card(row),
+            "kind": row.timeline_kind or (f"Сезон {row.season_number}" if row.season_number else None),
+            "current": row.id == t.id,
+        })
+    fr = await db.get(Franchise, t.franchise_id)
+    return {
+        "franchise": {"id": fr.id, "title": fr.name_ru, "orig": fr.name_orig} if fr else None,
+        "items": items,
+    }
+
+
+@router.get("/titles/{title_id}/similar")
+async def similar(title_id: int, db: DbDep, limit: int = 12):
+    await _load_title(db, title_id)
+    rows = await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres))
+        .join(SimilarTitle, SimilarTitle.similar_id == Title.id)
+        .where(SimilarTitle.title_id == title_id)
+        .order_by(asc(SimilarTitle.position))
+        .limit(limit)
+    )
+    return {"items": [title_card(t) for t in rows]}
+
+
+@router.get("/titles/{title_id}/seasons")
+async def seasons(title_id: int, db: DbDep):
+    """Сезоны и серии: [{n, year, tag, count, titles:[названия серий]}]"""
+    await _load_title(db, title_id)
+    rows = await db.scalars(
+        select(Season)
+        .options(selectinload(Season.episodes))
+        .where(Season.title_id == title_id)
+        .order_by(asc(Season.number))
+    )
+    return {"items": [{
+        "n": s.number, "year": s.year, "tag": s.tag, "count": s.episode_count,
+        "titles": [e.name_ru or f"Серия {e.number}" for e in s.episodes],
+    } for s in rows]}
+
+
+@router.get("/titles/{title_id}/people")
+async def people(title_id: int, db: DbDep):
+    """Персонажи (с сэйю) и актёры: {chars: [{name, role, va, img}], castPeople: [...]}"""
+    await _load_title(db, title_id)
+    rows = await db.scalars(
+        select(Role)
+        .where(Role.title_id == title_id)
+        .order_by(asc(Role.position))
+    )
+    chars, cast = [], []
+    for r in rows:
+        person_name = r.person.name_ru if r.person else None
+        if r.is_character:
+            chars.append({"name": r.character_name, "role": r.character_role,
+                          "va": person_name, "img": r.character_photo})
+        else:
+            cast.append({"name": person_name or r.character_name, "role": r.character_role,
+                         "img": r.character_photo or (r.person.photo_url if r.person else None)})
+    return {"chars": chars, "castPeople": cast}
+
+
+@router.get("/titles/by-external/{source}/{value}")
+async def by_external(source: str, value: str, db: DbDep):
+    """Resolve тайтла по внешнему ID: kinopoisk|shikimori|imdb|kodik|anilibria|..."""
+    row = await db.scalar(
+        select(ExternalId).where(ExternalId.source == source, ExternalId.value == value)
+    )
+    if not row:
+        raise ApiError("not_found", f"Тайтл с {source}={value} не найден", 404)
+    t = await db.scalar(
+        select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(Title.id == row.title_id)
+    )
+    return title_card(t)
+
+
+@router.get("/titles/by-key/{key:path}")
+async def by_key(key: str, db: DbDep, user: OptionalUser):
+    """Resolve по любому ключу: числовой id, старый canonical_id (kp:258621,
+    title:западня:1950), внешний ID или название. Для старых ссылок /t/{key}."""
+    from app.services.identity import resolve_title
+
+    key = key.strip().rstrip("/")
+    t = await resolve_title(db, key)
+    if not t:
+        raise ApiError("not_found", f"Тайтл «{key}» не найден", 404)
+    return title_full(
+        t,
+        status=await _user_status(db, user, t.id),
+        progress=await _user_progress(db, user, t.id),
+    )
+
+
+# ---------- жанры и страны ----------
+
+@router.get("/genres")
+async def genres(db: DbDep, kind: str = "title"):
+    rows = await db.execute(
+        select(Genre.name_ru, func.count(TitleGenre.title_id))
+        .join(TitleGenre, TitleGenre.genre_id == Genre.id)
+        .where(Genre.kind == kind)
+        .group_by(Genre.name_ru)
+        .order_by(desc(func.count(TitleGenre.title_id)))
+    )
+    return {"items": [{"name": name, "count": cnt} for name, cnt in rows]}
+
+
+@router.get("/countries")
+async def countries(db: DbDep):
+    rows = await db.execute(
+        select(Country.name_ru, func.count(TitleCountry.title_id))
+        .join(TitleCountry, TitleCountry.country_id == Country.id)
+        .group_by(Country.name_ru)
+        .order_by(desc(func.count(TitleCountry.title_id)))
+    )
+    return {"items": [{"name": name, "count": cnt} for name, cnt in rows]}
+
+
+# ---------- поиск (единый: тайтлы + персоны + подборки) ----------
+
+@router.get("/search")
+async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page: int = 1):
+    """Понимает: названия (рус/ориг), ссылки Кинопоиска/Shikimori, голые внешние ID,
+    персоны, подборки. Возвращает группы, как движок поиска фронта."""
+    q = q.strip()
+    if not q:
+        return {"titles": [], "persons": [], "collections": []}
+
+    like = f"%{q.lower()}%"
+    # внешние ID: «258687», «kinopoisk.ru/film/258687», «shikimori.one/animes/16498»
+    digits = "".join(ch for ch in q if ch.isdigit())
+    ext_conds = []
+    if digits and (len(digits) >= 4 or q.strip().isdigit()):
+        ext_conds.append(func.cast(ExternalId.value, String) == digits)
+        if "shikimori" in q or "animes" in q or "mangas" in q:
+            ext_conds = [ExternalId.source == "shikimori", ExternalId.value == digits]
+        elif "kinopoisk" in q or "film" in q or "series" in q:
+            ext_conds = [ExternalId.source == "kinopoisk", ExternalId.value == digits]
+    title_conds = [
+        func.lower(Title.name_ru).like(like),
+        func.lower(func.coalesce(Title.name_orig, "")).like(like),
+    ]
+    if ext_conds:
+        matched = select(ExternalId.title_id).where(and_(*ext_conds)) if len(ext_conds) > 1 \
+            else select(ExternalId.title_id).where(ext_conds[0])
+        title_conds.append(Title.id.in_(matched))
+
+    stmt = select(Title).where(or_(*title_conds)).options(
+        selectinload(Title.genres), selectinload(Title.countries)
+    )
+    total_titles = await db.scalar(select(func.count()).select_from(stmt.subquery()))
+    limit = 30 if full else 5
+    title_rows = await db.scalars(
+        stmt.order_by(desc(Title.popularity)).offset((page - 1) * limit if full else 0).limit(limit)
+    )
+
+    # персоны
+    p_stmt = select(Person).where(or_(
+        func.lower(Person.name_ru).like(like),
+        func.lower(func.coalesce(Person.name_orig, "")).like(like),
+    )).order_by(desc(Person.id))
+    p_total = await db.scalar(select(func.count()).select_from(p_stmt.subquery()))
+    p_rows = await db.scalars(p_stmt.limit(2 if not full else 20))
+
+    # подборки (публичные + свои, если авторизован)
+    c_conds = [Collection.is_public.is_(True)]
+    if user:
+        c_conds.append(Collection.user_id == user.id)
+    c_stmt = select(Collection).where(or_(*c_conds), func.lower(Collection.title).like(like))
+    c_total = await db.scalar(select(func.count()).select_from(c_stmt.subquery()))
+    c_rows = await db.scalars(c_stmt.limit(3 if not full else 20))
+
+    return {
+        "titles": {"count": total_titles or 0, "items": [title_card(t) for t in title_rows]},
+        "persons": {"count": p_total or 0, "items": [{
+            "id": p.id, "title": p.name_ru, "alt": p.name_orig,
+            "kind": p.kind, "img": p.photo_url,
+        } for p in p_rows]},
+        "collections": {"count": c_total or 0, "items": [{
+            "id": c.id, "title": c.title, "author": c.user_id, "cover": c.cover_url,
+        } for c in c_rows]},
+        "query": q,
+    }
+
+
+# ---------- расписание ----------
+
+@router.get("/schedule")
+async def schedule(db: DbDep):
+    """Сетка недели: [{id, wd (1=Пн..7=Вс), time, ep, fin, title: карточка}]"""
+    rows = await db.execute(
+        select(ScheduleSlot, Title)
+        .join(Title, Title.id == ScheduleSlot.title_id)
+        .options(selectinload(Title.genres))
+        .order_by(asc(ScheduleSlot.weekday), asc(ScheduleSlot.time))
+    )
+    items = []
+    for slot, t in rows:
+        items.append({
+            "id": t.id, "wd": slot.weekday, "time": slot.time,
+            "ep": slot.episode, "fin": slot.is_final, "title": title_card(t),
+        })
+    return {"items": items}
+
+
+# ---------- главная ----------
+
+@router.get("/home")
+async def home(db: DbDep, user: OptionalUser):
+    """Hero + ряды. У авторизованных первым рядом — «Продолжить просмотр»."""
+    popular = await db.scalars(
+        select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(Title.popularity > 0).order_by(desc(Title.popularity)).limit(12)
+    )
+    pop_items = [title_card(t) for t in popular]
+    hero = pop_items[0] if pop_items else None
+
+    rows = []
+    if user:
+        cont = await db.scalars(
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.countries))
+            .join(WatchProgress, WatchProgress.title_id == Title.id)
+            .where(WatchProgress.user_id == user.id)
+            .order_by(desc(WatchProgress.updated_at)).limit(10)
+        )
+        cont_items = []
+        for t in cont:
+            prog = await db.get(WatchProgress, {"user_id": user.id, "title_id": t.id})
+            card = title_card(t)
+            card["progress"] = {"season": prog.season, "ep": prog.episode, "pct": prog.position_pct}
+            cont_items.append(card)
+        if cont_items:
+            rows.append({"key": "continue", "title": "Продолжить просмотр", "items": cont_items})
+    if pop_items:
+        rows.append({"key": "popular", "title": "Популярное", "items": pop_items[:10]})
+    new_items = await db.scalars(
+        select(Title).options(selectinload(Title.genres))
+        .order_by(desc(Title.created_at)).limit(10)
+    )
+    rows.append({"key": "new", "title": "Новинки", "items": [title_card(t) for t in new_items]})
+    return {"hero": hero, "rows": rows}
+
+
+# ---------- персоны ----------
+
+@router.get("/persons/{person_id}")
+async def get_person(person_id: int, db: DbDep):
+    p = await db.get(Person, person_id)
+    if not p:
+        raise ApiError("not_found", "Персона не найдена", 404)
+    roles = await db.scalars(
+        select(Role)
+        .where(or_(Role.person_id == p.id, Role.character_name == p.name_ru))
+        .order_by(asc(Role.position))
+    )
+    titles = []
+    for r in roles:
+        t = await db.scalar(
+            select(Title).options(selectinload(Title.genres)).where(Title.id == r.title_id)
+        )
+        if t:
+            titles.append(title_card(t))
+    return {
+        "id": p.id, "title": p.name_ru, "alt": p.name_orig, "kind": p.kind,
+        "img": p.photo_url, "desc": p.description, "titles": titles,
+    }

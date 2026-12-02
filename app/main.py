@@ -1,0 +1,59 @@
+"""Kuvion API — точка входа.
+
+Запуск: uvicorn app.main:app --host 0.0.0.0 --port 8000
+Или через лаунчер: python scripts/launcher.py
+"""
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.api.v1 import api, include_modules
+from app.core.config import get_settings
+from app.core.db import create_all
+from app.core.errors import ApiError, api_error_handler, unhandled_error_handler, validation_handler
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # v0.1: создаём таблицы при старте (после стабилизации схемы — Alembic)
+    await create_all()
+    from app.modules.players import seed_player_sources
+
+    await seed_player_sources()
+    yield
+    # закрываем HTTP-клиенты внешних провайдеров, если они создавались
+    from app.modules.players import close_providers
+
+    await close_providers()
+
+
+def create_app() -> FastAPI:
+    cfg = get_settings()
+    app = FastAPI(title="Kuvion API", version="0.1.0", lifespan=lifespan, docs_url="/api/docs")
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_list,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    include_modules()
+    app.include_router(api)
+
+    app.add_exception_handler(ApiError, api_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_handler)
+    app.add_exception_handler(Exception, unhandled_error_handler)
+
+    @app.get("/")
+    async def root(_req: Request) -> JSONResponse:
+        return JSONResponse({"name": "Kuvion API", "docs": "/api/docs", "health": "/api/v1/health"})
+
+    return app
+
+
+app = create_app()

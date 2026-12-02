@@ -1,0 +1,558 @@
+"""Модуль spaces: контракт фронтенда один-в-один.
+
+Фронт (kuvion.github.io) читает данные через KuvionData.api.<страница>() —
+каждый метод возвращает «пространство» демо-базы. Этот модуль отдаёт те же
+пространства с реальными данными:
+
+    GET /api/v1/spaces/home
+    GET /api/v1/spaces/catalog?limit=60
+    GET /api/v1/spaces/title?id=<title_id|slug>      — страница тайтла
+    GET /api/v1/spaces/manga
+    GET /api/v1/spaces/person?id=<person_id>&mode=seiyuu|people
+    GET /api/v1/spaces/mylist                        — авторизация
+    GET /api/v1/spaces/collections | colls | collnew
+    GET /api/v1/spaces/schedule
+    GET /api/v1/spaces/search?q=…
+    GET /api/v1/spaces/notifs | profile | settings | plus
+
+Структура ответов = структура пространств в assets/kuvion-data.js
+(см. docs/API.md). Когда бэкенд готов, фронт просто меняет тела методов
+api.* на fetch этих эндпоинтов — правки страниц не нужны.
+"""
+from datetime import datetime, timezone
+
+from fastapi import APIRouter
+from sqlalchemy import asc, desc, or_, select
+from sqlalchemy.orm import selectinload
+
+from app.api.deps import DbDep, OptionalUser
+from app.core.errors import ApiError
+from app.models.catalog import Franchise, Person, Role, ScheduleSlot, Season, Title
+from app.models.manga import MANGA_KIND_RU, MANGA_STATUS_RU, MangaStatus, MangaTitle
+from app.models.players import WatchProgress
+from app.models.social import STATUS_RU, Collection, ListStatus
+from app.modules.catalog import KIND_RU, _rating
+from app.services.identity import resolve_title
+
+router = APIRouter(prefix="/spaces", tags=["spaces"])
+
+STATUS = STATUS_RU  # {"watching": "Смотрю", ...} — как в демо-слое
+STATUS_FULL = dict(STATUS_RU, dropped="Бросил читать")
+MANGA_STATUS = MANGA_STATUS_RU
+
+SPACES = (
+    "home", "catalog", "title", "manga", "person", "colls", "mylist",
+    "collections", "collnew", "schedule", "search", "notifs", "profile",
+    "settings", "plus",
+)
+
+
+# ---------- карточки в форме демо-слоя ----------
+
+def space_card(t: Title, status: str | None = None) -> dict:
+    """Карточка тайтла: надмножество полей демо-карточки (лишнее фронт игнорирует)."""
+    wide = t.wide_urls or []
+    card = {
+        "id": str(t.id),
+        "title": t.name_ru,
+        "alt": t.name_orig,
+        "year": t.year,
+        "type": KIND_RU.get(t.kind, t.kind),
+        "kind": t.kind,
+        "genres": [g.name_ru for g in t.genres],
+        "rating": _rating(t),
+        "poster": t.poster_url,
+        "wide": wide[0] if wide else None,
+        "wideList": wide,
+        "isNew": t.is_new,
+        "ongoing": t.release_status == "ongoing",
+        "pop": t.popularity,
+        "added": t.created_at.date().isoformat() if t.created_at else None,
+        "desc": t.description,
+    }
+    if t.countries:
+        card["country"] = [c.name_ru for c in t.countries]
+    if status:
+        card["status"] = status
+    return card
+
+
+def _cards_dict(titles, statuses: dict[int, str] | None = None) -> dict:
+    statuses = statuses or {}
+    return {str(t.id): space_card(t, statuses.get(t.id)) for t in titles}
+
+
+async def _user_statuses(db, user, title_ids: list[int]) -> dict[int, str]:
+    if not user or not title_ids:
+        return {}
+    result = await db.execute(
+        select(ListStatus).where(ListStatus.user_id == user.id, ListStatus.title_id.in_(title_ids))
+    )
+    return {row.title_id: row.status for row in result.scalars()}
+
+
+async def _load_titles(db, ids: list[int]) -> dict[int, Title]:
+    if not ids:
+        return {}
+    rows = await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(Title.id.in_(ids))
+    )
+    return {t.id: t for t in rows}
+
+
+# ---------- пространства ----------
+
+async def space_home(db, user) -> dict:
+    base = select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
+    top = list(await db.scalars(base.order_by(desc(Title.popularity), desc(Title.rating)).limit(13)))
+    anime = list(await db.scalars(
+        base.where(Title.kind == "anime").order_by(desc(Title.popularity)).limit(5)))
+    fresh = list(await db.scalars(
+        base.where(Title.is_new.is_(True)).order_by(desc(Title.created_at)).limit(6)))
+    if not fresh:
+        fresh = list(await db.scalars(base.order_by(desc(Title.created_at)).limit(6)))
+
+    # «Продолжить просмотр» — только у авторизованных
+    cont: list[dict] = []
+    if user:
+        rows = await db.execute(
+            select(Title, WatchProgress)
+            .join(WatchProgress, WatchProgress.title_id == Title.id)
+            .options(selectinload(Title.genres), selectinload(Title.countries))
+            .where(WatchProgress.user_id == user.id)
+            .order_by(desc(WatchProgress.updated_at)).limit(6)
+        )
+        for t, prog in rows:
+            sub_parts = []
+            if prog.season:
+                sub_parts.append(f"{prog.season} сезон")
+            if prog.episode:
+                sub_parts.append(f"Серия {prog.episode}")
+            cont.append({
+                "t": space_card(t),
+                "sub": " · ".join(sub_parts) or (f"Фильм · {t.year}" if t.year else ""),
+                "pct": round(prog.position_pct, 3),
+                "left": "Продолжить",
+            })
+
+    ids = [t.id for t in top + anime + fresh]
+    statuses = await _user_statuses(db, user, ids)
+    return {
+        "status": STATUS,
+        "titles": _cards_dict(top, statuses),
+        "hero": [space_card(t, statuses.get(t.id)) for t in top[:5]],
+        "cont": cont,
+        "rows": {
+            "trend": [space_card(t, statuses.get(t.id)) for t in top[:9]],
+            "anime": [space_card(t, statuses.get(t.id)) for t in anime],
+            "new": [space_card(t, statuses.get(t.id)) for t in fresh],
+        },
+    }
+
+
+async def space_catalog(db, user, limit: int = 60) -> dict:
+    rows = await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .order_by(desc(Title.popularity), desc(Title.rating))
+        .limit(max(1, min(limit, 200)))
+    )
+    titles = list(rows)
+    statuses = await _user_statuses(db, user, [t.id for t in titles])
+    return {"status": STATUS, "titles": _cards_dict(titles, statuses)}
+
+
+async def space_title(db, user, key: str) -> dict:
+    resolved = await resolve_title(db, key)
+    if not resolved:
+        raise ApiError("not_found", "Тайтл не найден", 404)
+    t = await db.scalar(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries),
+                 selectinload(Title.seasons).selectinload(Season.episodes),
+                 selectinload(Title.roles).selectinload(Role.person))
+        .where(Title.id == resolved.id)
+    )
+
+    related: list[Title] = []
+    chronology: list[dict] = []
+    franchise = None
+    if t.franchise_id:
+        franchise = await db.get(Franchise, t.franchise_id)
+        members = list(await db.scalars(
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.countries))
+            .where(Title.franchise_id == t.franchise_id)
+            .order_by(asc(Title.timeline_position), asc(Title.season_number))
+        ))
+        related.extend(members)
+        chronology = [{
+            "t": space_card(m),
+            "kind": m.timeline_kind or (f"Сезон {m.season_number}" if m.season_number else None),
+            "current": m.id == t.id,
+        } for m in members]
+
+    similar = list(await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(Title.kind == t.kind, Title.id != t.id,
+               or_(Title.popularity > 0, Title.rating.is_not(None)))
+        .order_by(desc(Title.rating), desc(Title.popularity)).limit(7)
+    ))
+    related_ids = {x.id for x in related}
+    related.extend(x for x in similar if x.id not in related_ids)
+
+    popular = list(await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(Title.id != t.id).order_by(desc(Title.rating)).limit(4)
+    ))
+
+    chars, cast = [], []
+    for r in (t.roles or []):
+        person_name = r.person.name_ru if r.person else None
+        if r.is_character:
+            chars.append({"name": r.character_name, "role": r.character_role,
+                          "va": person_name, "img": r.character_photo})
+        else:
+            cast.append({"name": person_name or r.character_name, "role": r.character_role,
+                         "img": r.character_photo or (r.person.photo_url if r.person else None)})
+
+    seasons = [{
+        "n": s.number, "year": s.year, "tag": s.tag, "count": s.episode_count,
+        "titles": [e.name_ru or f"Серия {e.number}" for e in s.episodes],
+    } for s in (t.seasons or [])]
+
+    statuses = await _user_statuses(db, user, [x.id for x in related] + [t.id])
+    status = statuses.get(t.id)
+    prog = None
+    if user:
+        p = await db.get(WatchProgress, {"user_id": user.id, "title_id": t.id})
+        if p:
+            prog = {"src": p.source_id, "season": p.season, "ep": p.episode,
+                    "voice": p.voice, "pct": round(p.position_pct, 3)}
+
+    tp = space_card(t, status)
+    tp.update({
+        "stills": t.stills or [],
+        "trailer": t.trailer_url,
+        "age": t.age_rating,
+        "duration": t.duration_min,
+        "endYear": t.end_year,
+        "seasonNumber": t.season_number,
+        "franchiseId": t.franchise_id,
+        "franchise": {"id": franchise.id, "title": franchise.name_ru,
+                      "orig": franchise.name_orig} if franchise else None,
+        "progress": prog,
+    })
+    return {
+        "status": STATUS,
+        "titles": _cards_dict(related, statuses),
+        "tp": tp,
+        "stills": t.stills or [],
+        "chars": chars,
+        "castPeople": cast,
+        "chronology": chronology,
+        "seasons": seasons,
+        "similar": [space_card(x, statuses.get(x.id)) for x in similar],
+        "popular": [space_card(x) for x in popular],
+    }
+
+
+async def space_manga(db, user) -> dict:
+    rows = await db.scalars(select(MangaTitle).order_by(desc(MangaTitle.popularity)).limit(60))
+    manga_statuses: dict[int, str] = {}
+    if user:
+        st = await db.execute(select(MangaStatus).where(MangaStatus.user_id == user.id))
+        manga_statuses = {row.manga_id: row.status for row in st.scalars()}
+    titles = {}
+    for m in rows:
+        card = {
+            "id": str(m.id), "title": m.name_ru, "orig": m.name_orig,
+            "type": MANGA_KIND_RU.get(m.kind, m.kind), "kind": m.kind,
+            "country": (m.extra or {}).get("country"),
+            "year": m.year, "end": m.end_year,
+            "pub": m.pub_status, "chapters": m.chapters, "volumes": m.volumes,
+            "cadence": m.cadence,
+            "start": m.start_date.isoformat() if m.start_date else None,
+            "lastDate": m.last_date.isoformat() if m.last_date else None,
+            "author": m.author, "artist": (m.extra or {}).get("artist"),
+            "publisher": m.publisher, "magazine": m.magazine,
+            "genres": (m.extra or {}).get("genres") or [],
+            "rating": m.rating, "age": m.age,
+            "poster": m.poster_url, "wide": (m.wide_urls or [""])[0] or None,
+            "pop": m.popularity,
+            "added": m.created_at.date().isoformat() if m.created_at else None,
+            "isNew": (m.extra or {}).get("isNew", False),
+            "desc": m.description,
+        }
+        if m.id in manga_statuses:
+            card["status"] = manga_statuses[m.id]
+        titles[str(m.id)] = card
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return {"now": now, "status": MANGA_STATUS, "statusFull": STATUS_FULL, "titles": titles}
+
+
+async def space_person(db, person_id: int, mode: str = "people") -> dict:
+    p = await db.get(Person, person_id)
+    if not p:
+        raise ApiError("not_found", "Персона не найдена", 404)
+    result = await db.execute(
+        select(Role).where(Role.person_id == p.id).order_by(asc(Role.position))
+    )
+    role_rows = list(result.scalars())
+    titles_by_id = await _load_titles(db, [r.title_id for r in role_rows])
+
+    is_seiyuu = mode == "seiyuu" or p.kind == "seiyuu"
+    meta = ["Сэйю" if is_seiyuu else (p.extra or {}).get("profession", "Актёр")]
+    for extra_key in ("birth_date", "birth_place"):
+        v = (p.extra or {}).get(extra_key)
+        if v:
+            meta.append(v)
+
+    film, chars, film_titles = [], [], []
+    for r in role_rows:
+        t = titles_by_id.get(r.title_id)
+        if t is None:
+            continue
+        if t.id not in [x.id for x in film_titles]:
+            film_titles.append(t)
+        if r.is_character:
+            chars.append({"name": r.character_name, "from": t.name_ru,
+                          "img": r.character_photo})
+            film.append({"id": str(t.id), "role": r.character_name})
+        else:
+            film.append({"id": str(t.id), "role": r.character_role})
+
+    person_data = {
+        "name": p.name_ru, "orig": p.name_orig, "photo": p.photo_url,
+        "backdrop": (p.extra or {}).get("backdrop"),
+        "meta": [m for m in meta if m],
+        "desc": p.description,
+        "facts": (p.extra or {}).get("facts") or [],
+        "filmTitle": "Озвучивал" if is_seiyuu else "Где снимался",
+        "film": film,
+        "chars": chars,
+        "photos": (p.extra or {}).get("photos") or [],
+    }
+    return {
+        "status": STATUS,
+        "titles": _cards_dict(film_titles),
+        "persons": {"seiyuu" if is_seiyuu else "people": person_data},
+    }
+
+
+async def _collection_card(db, c: Collection, posters: dict, user_flag: bool = False) -> dict:
+    titles_ids = [it.title_id for it in (c.items or [])]
+    cards: list[Title] = []
+    if titles_ids:
+        cards = list(await db.scalars(
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.countries))
+            .where(Title.id.in_(titles_ids))
+        ))
+    card = {
+        "id": str(c.id), "name": c.title, "desc": c.description,
+        "author": str(c.user_id), "likes": 0, "views": 0,
+        "made": c.created_at.date().isoformat() if c.created_at else None,
+        "vis": "public" if c.is_public else "private",
+        "titles": [str(i) for i in titles_ids],
+    }
+    if user_flag:
+        card["user"] = True
+    for t in cards:
+        posters[str(t.id)] = t.poster_url
+    if c.cover_url and cards:
+        posters[str(cards[0].id)] = c.cover_url
+    return card
+
+
+async def space_colls(db, user) -> dict:
+    public_rows = await db.scalars(
+        select(Collection)
+        .options(selectinload(Collection.items))
+        .where(Collection.is_public.is_(True))
+        .order_by(desc(Collection.id)).limit(20)
+    )
+    demo = [await _collection_card(db, c, posters := {}) for c in public_rows]
+    seed = []
+    if user:
+        seed_rows = await db.scalars(
+            select(Collection)
+            .options(selectinload(Collection.items))
+            .where(Collection.user_id == user.id)
+            .order_by(desc(Collection.updated_at))
+        )
+        seed = [await _collection_card(db, c, posters, user_flag=True) for c in seed_rows]
+    return {"key": "kuvion_colls_v1", "posters": posters, "demo": demo, "seed": seed}
+
+
+async def space_mylist(db, user) -> dict:
+    if not user:
+        raise ApiError("unauthorized", "Требуется вход", 401)
+    rows = await db.execute(
+        select(ListStatus, Title)
+        .join(Title, Title.id == ListStatus.title_id)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(ListStatus.user_id == user.id)
+        .order_by(desc(ListStatus.updated_at)).limit(200)
+    )
+    titles, statuses = [], {}
+    for st, t in rows:
+        titles.append(t)
+        statuses[t.id] = st.status
+    return {"status": STATUS, "titles": _cards_dict(titles, statuses)}
+
+
+async def space_schedule(db) -> dict:
+    slots = await db.execute(
+        select(ScheduleSlot, Title)
+        .join(Title, Title.id == ScheduleSlot.title_id)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .order_by(asc(ScheduleSlot.weekday), asc(ScheduleSlot.time))
+    )
+    titles, grid = [], {wd: [] for wd in range(1, 8)}
+    for slot, t in slots:
+        titles.append(t)
+        grid[slot.weekday].append({
+            "t": space_card(t), "time": slot.time, "ep": slot.episode, "fin": slot.is_final,
+        })
+    day_names = {1: "Пн", 2: "Вт", 3: "Ср", 4: "Чт", 5: "Пт", 6: "Сб", 7: "Вс"}
+    return {
+        "status": STATUS,
+        "titles": _cards_dict(titles),
+        "grid": [{"wd": wd, "day": day_names[wd], "items": grid[wd]} for wd in range(1, 8)],
+    }
+
+
+async def space_search(db, user, q: str) -> dict:
+    q = (q or "").strip()
+    if not q:
+        return {"status": STATUS, "titles": {}, "persons": {}}
+    like = f"%{q.lower()}%"
+    rows = await db.scalars(
+        select(Title)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(or_(
+            Title.name_ru.ilike(like),
+            Title.name_orig.ilike(like),
+        )).order_by(desc(Title.popularity)).limit(30)
+    )
+    persons = await db.scalars(
+        select(Person).where(or_(Person.name_ru.ilike(like), Person.name_orig.ilike(like)))
+        .order_by(desc(Person.id)).limit(10)
+    )
+    return {
+        "status": STATUS,
+        "titles": _cards_dict(list(rows)),
+        "persons": {str(p.id): {"id": str(p.id), "title": p.name_ru, "alt": p.name_orig,
+                                "kind": p.kind, "img": p.photo_url} for p in persons},
+        "query": q,
+    }
+
+
+async def space_notifs(db, user) -> dict:
+    if not user:
+        raise ApiError("unauthorized", "Требуется вход", 401)
+    from app.models.users import Notification
+    rows = await db.scalars(
+        select(Notification).where(Notification.user_id == user.id)
+        .order_by(desc(Notification.created_at)).limit(50)
+    )
+    return {"status": STATUS, "items": [{
+        "id": n.id, "kind": n.kind, "title": n.title, "body": n.body,
+        "url": n.url, "isRead": n.is_read,
+        "createdAt": n.created_at.isoformat() if n.created_at else None,
+    } for n in rows]}
+
+
+async def space_profile(db, user) -> dict:
+    if not user:
+        raise ApiError("unauthorized", "Требуется вход", 401)
+    from app.modules.auth import user_public
+    result = await db.execute(
+        select(ListStatus.title_id).where(ListStatus.user_id == user.id)
+    )
+    lib_count = len(result.scalars().all())
+    return {"status": STATUS, "user": user_public(user), "stats": {"titles": lib_count}}
+
+
+async def space_settings(db, user) -> dict:
+    if not user:
+        raise ApiError("unauthorized", "Требуется вход", 401)
+    from app.models.users import UserSettings
+    s = await db.get(UserSettings, user.id)
+    settings = {
+        "appearance": (s.appearance if s else {}) or {},
+        "cardSize": s.card_size if s else "m",
+        "anim": (s.anim if s else {}) or {},
+        "notify": (s.notify if s else {}) or {},
+    }
+    return {"status": STATUS, "settings": settings}
+
+
+async def space_plus(db, user) -> dict:
+    plans = [
+        {"id": "month", "title": "Месяц", "price": "199 ₽", "period": "в месяц"},
+        {"id": "year", "title": "Год", "price": "1 690 ₽", "period": "в год", "best": True},
+    ]
+    plus = bool(user and user.plus_until and user.plus_until > datetime.now(timezone.utc))
+    return {"status": STATUS, "plans": plans, "plus": plus}
+
+
+async def space_collections(db, user, mine: bool = False) -> dict:
+    stmt = select(Collection).options(selectinload(Collection.items))
+    if mine:
+        if not user:
+            raise ApiError("unauthorized", "Требуется вход", 401)
+        stmt = stmt.where(Collection.user_id == user.id)
+    else:
+        stmt = stmt.where(Collection.is_public.is_(True))
+    rows = await db.scalars(stmt.order_by(desc(Collection.updated_at)).limit(50))
+    posters: dict[str, str] = {}
+    items = [await _collection_card(db, c, posters) for c in rows]
+    return {"status": STATUS, "items": items, "posters": posters}
+
+
+# ---------- роутер ----------
+
+@router.get("/{space}")
+async def get_space(space: str, db: DbDep, user: OptionalUser,
+                    id: str = "", q: str = "", mode: str = "people", limit: int = 60):
+    if space not in SPACES:
+        raise ApiError("not_found", f"Пространство «{space}» не существует", 404)
+    if space == "home":
+        return await space_home(db, user)
+    if space == "catalog":
+        return await space_catalog(db, user, limit)
+    if space == "title":
+        if not id:
+            raise ApiError("bad_query", "Нужен параметр id (title_id или slug)", 422)
+        return await space_title(db, user, id)
+    if space == "manga":
+        return await space_manga(db, user)
+    if space == "person":
+        if not id or not id.isdigit():
+            raise ApiError("bad_query", "Нужен параметр id (person_id)", 422)
+        return await space_person(db, int(id), mode)
+    if space == "colls":
+        return await space_colls(db, user)
+    if space == "mylist":
+        return await space_mylist(db, user)
+    if space == "collections":
+        return await space_collections(db, user)
+    if space == "collnew":
+        return await space_collections(db, user, mine=True)
+    if space == "schedule":
+        return await space_schedule(db)
+    if space == "search":
+        return await space_search(db, user, q)
+    if space == "notifs":
+        return await space_notifs(db, user)
+    if space == "profile":
+        return await space_profile(db, user)
+    if space == "settings":
+        return await space_settings(db, user)
+    return await space_plus(db, user)
