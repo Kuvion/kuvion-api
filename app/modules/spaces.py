@@ -60,7 +60,7 @@ def space_card(t: Title, status: str | None = None) -> dict:
         "type": KIND_RU.get(t.kind, t.kind),
         "kind": t.kind,
         "genres": [g.name_ru for g in t.genres],
-        "rating": _rating(t),
+        "rating": _rating(t) or 0,
         "poster": t.poster_url,
         "wide": wide[0] if wide else None,
         "wideList": wide,
@@ -164,7 +164,15 @@ async def space_catalog(db, user, limit: int = 60) -> dict:
     return {"status": STATUS, "titles": _cards_dict(titles, statuses)}
 
 
-async def space_title(db, user, key: str) -> dict:
+async def space_title(db, user, key: str = "") -> dict:
+    # без id — самый популярный тайтл (страница /title/ открыта напрямую)
+    if not key:
+        top = await db.scalar(
+            select(Title).order_by(desc(Title.popularity), desc(Title.rating)).limit(1)
+        )
+        if not top:
+            raise ApiError("not_found", "В базе нет ни одного тайтла", 404)
+        key = str(top.id)
     resolved = await resolve_title(db, key)
     if not resolved:
         raise ApiError("not_found", "Тайтл не найден", 404)
@@ -513,7 +521,16 @@ async def space_collections(db, user, mine: bool = False) -> dict:
     rows = await db.scalars(stmt.order_by(desc(Collection.updated_at)).limit(50))
     posters: dict[str, str] = {}
     items = [await _collection_card(db, c, posters) for c in rows]
-    return {"status": STATUS, "items": items, "posters": posters}
+    # карточки тайтлов, входящих в подборки: страница рисует из KUV.titles
+    # (демо-слой подавал сюда алиас каталога — держим совместимость)
+    member_ids = [it.title_id for c in rows for it in (c.items or [])]
+    members = await _load_titles(db, member_ids)
+    return {
+        "status": STATUS,
+        "items": items,
+        "posters": posters,
+        "titles": _cards_dict(list(members.values())),
+    }
 
 
 # ---------- роутер ----------
@@ -528,8 +545,7 @@ async def get_space(space: str, db: DbDep, user: OptionalUser,
     if space == "catalog":
         return await space_catalog(db, user, limit)
     if space == "title":
-        if not id:
-            raise ApiError("bad_query", "Нужен параметр id (title_id или slug)", 422)
+        # id не обязателен: без него — самый популярный тайтл
         return await space_title(db, user, id)
     if space == "manga":
         return await space_manga(db, user)

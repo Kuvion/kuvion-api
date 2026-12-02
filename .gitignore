@@ -27,3 +27,7 @@ api-url.local.json
 # IDE
 .idea/
 .vscode/
+
+# GUI-лаунчер (launcher.pyw): локальные настройки и логи
+manager_settings.json
+manager_crash.log

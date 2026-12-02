@@ -34,12 +34,17 @@ def create_app() -> FastAPI:
     cfg = get_settings()
     app = FastAPI(title="Kuvion API", version="0.1.0", lifespan=lifespan, docs_url="/api/docs")
 
+    # allow_private_network: фронт лежит на публичном HTTPS (kuvion.github.io),
+    # а локальный API — на http://127.0.0.1:8000. Chrome на такой запрос
+    # присылает preflight с Access-Control-Request-Private-Network и без
+    # разрешающего заголовка блокирует запрос (Private/Local Network Access).
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_list,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        allow_private_network=True,
     )
 
     include_modules()

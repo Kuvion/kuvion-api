@@ -15,3 +15,8 @@ httpx>=0.27
 # --- разработка/тесты ---
 pytest>=8
 pytest-asyncio>=0.23
+
+# --- GUI-лаунчер (launcher.pyw) ---
+# Нужен только для графического менеджера; без него работают
+# start-kuvion.cmd и scripts/launcher.py
+PySide6>=6.6

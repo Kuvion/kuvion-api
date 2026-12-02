@@ -83,40 +83,19 @@ async def start_tunnel(cloudflared: str, port: int) -> tuple[subprocess.Popen, s
 
 
 async def publish_api_url(url: str) -> None:
-    """Обновляет api-url.json в репозитории фронта через GitHub Contents API."""
+    """Обновляет api-url.json в репозитории фронта (общий модуль scripts/publish_url)."""
     cfg = get_settings()
     if not cfg.github_token:
         log("GITHUB_TOKEN не задан — api-url.json не публикуется (продолжаем без публикации)")
         return
-    api = "https://api.github.com"
-    headers = {
-        "Authorization": f"Bearer {cfg.github_token}",
-        "Accept": "application/vnd.github+json",
-    }
-    path_url = f"{api}/repos/{cfg.frontend_repo}/contents/api-url.json?ref={cfg.frontend_branch}"
-    payload = {
-        "apiUrl": url,
-        "updatedAt": datetime.now(timezone.utc).isoformat(),
-        "version": 1,
-    }
-    content = base64.b64encode(json.dumps(payload, ensure_ascii=False, indent=2).encode()).decode()
-    async with httpx.AsyncClient(timeout=20) as client:
-        sha = None
-        r = await client.get(path_url, headers=headers)
-        if r.status_code == 200:
-            sha = r.json().get("sha")
-        body = {
-            "message": "chore: update api-url.json (backend tunnel)",
-            "content": content,
-            "branch": cfg.frontend_branch,
-        }
-        if sha:
-            body["sha"] = sha
-        r = await client.put(path_url, headers=headers, json=body)
-        if r.status_code in (200, 201):
-            log(f"api-url.json опубликован: {url}")
-        else:
-            log(f"ошибка публикации api-url.json: {r.status_code} {r.text[:200]}")
+    from scripts.publish_url import publish_api_url as do_publish
+
+    ok, message = await asyncio.to_thread(
+        do_publish, url, cfg.frontend_repo, cfg.github_token, cfg.frontend_branch)
+    if ok:
+        log(f"api-url.json опубликован: {url}")
+    else:
+        log(f"ошибка публикации api-url.json: {message}")
 
 
 async def wait_health(port: int, timeout: float = 60.0) -> bool:
