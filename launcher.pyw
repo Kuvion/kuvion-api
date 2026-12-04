@@ -103,6 +103,12 @@ AUTOSTART_SERVER = True
 AUTOSTART_CLOUDFLARE = True
 
 RECOVER_DELAY = 5
+# Защита от цикла падений: если сервер умирает CRASH_LOOP_MAX раз
+# за CRASH_LOOP_WINDOW секунд — автоперезапуск останавливается
+# (каждые 5 секунд поднимать заведомо падающий сервер бессмысленно,
+# это скрывало причину: нет зависимостей, занят порт, недоступна БД)
+CRASH_LOOP_MAX = 3
+CRASH_LOOP_WINDOW = 90
 DB_CHECK_INTERVAL_MS = 15000
 
 AUTOSTART_REG_NAME = "KuvionServerManager"
@@ -225,7 +231,6 @@ def server_python() -> Path:
         return VENV_PY
     return Path(sys.executable)
 
-
 def venv_ready() -> bool:
     """Быстрая проверка: .venv есть и зависимости проекта на месте."""
     if not VENV_PY.exists():
@@ -261,8 +266,9 @@ def ensure_env_file(log) -> bool:
 
 def _pip_install(log) -> bool:
     log("SETUP", "Ставлю зависимости в .venv (до 3 минут, один раз)...")
+    cmd = [str(VENV_PY), "-m", "pip", "install", "-q", "-r", str(REQUIREMENTS)]
     proc = subprocess.Popen(
-        [str(VENV_PY), "-m", "pip", "install", "-q", "-r", str(REQUIREMENTS)],
+        cmd,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
         text=True, encoding="utf-8", errors="replace",
@@ -274,8 +280,25 @@ def _pip_install(log) -> bool:
             log("SETUP", line[:200])
     code = proc.wait()
     if code != 0:
-        log("ERROR", f"pip install завершился с кодом {code}.")
-        return False
+        # pypi.org из РФ бывает недоступен — пробуем зеркало Яндекса
+        log("SETUP", "pip упал с кодом " + str(code) + ", пробую зеркало mirror.yandex.ru…")
+        mirror = cmd + ["-i", "https://mirror.yandex.ru/mirrors/pypi/simple",
+                        "--trusted-host", "mirror.yandex.ru"]
+        proc = subprocess.Popen(
+            mirror,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace",
+            cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
+        )
+        for line in proc.stdout or []:
+            line = line.strip()
+            if line:
+                log("SETUP", line[:200])
+        code = proc.wait()
+        if code != 0:
+            log("ERROR", f"pip install завершился с кодом {code}.")
+            return False
     log("SETUP", "Зависимости установлены.")
     return True
 
@@ -666,6 +689,9 @@ class ProcessManager:
         self.log_history = deque(maxlen=MAX_LOG_LINES)
         self.log_lock = threading.Lock()
         self._bootstrapping = False
+        # защита от цикла падений (см. CRASH_LOOP_* в настройках)
+        self._crash_times: list[float] = []
+        self._server_started_at = 0.0
 
     # --------------------------------------------------------
     # ЛОГИ
@@ -823,6 +849,7 @@ class ProcessManager:
             return
 
         pid = self.server_process.pid
+        self._server_started_at = time.monotonic()
 
         threading.Thread(
             target=self._read_stream,
@@ -858,9 +885,32 @@ class ProcessManager:
         self.signals.process_state.emit("server", False, code)
 
         if AUTO_RECOVER and not self.server_manual_stop:
+            # ---- защита от цикла падений ----
+            # сервер, проживший >CRASH_LOOP_WINDOW секунд, считается
+            # «нормальным»: его падение начинает счёт заново
+            ran_long = (time.monotonic() - self._server_started_at) > CRASH_LOOP_WINDOW
+            if ran_long:
+                self._crash_times = []
+            self._crash_times.append(time.monotonic())
+            self._crash_times = [
+                t for t in self._crash_times
+                if time.monotonic() - t <= CRASH_LOOP_WINDOW
+            ]
+            if len(self._crash_times) >= CRASH_LOOP_MAX:
+                self.log(
+                    "ERROR",
+                    f"Сервер падает {len(self._crash_times)} раза подряд — "
+                    "автоперезапуск ОСТАНОВЛЕН. Причину видно в логе выше "
+                    "(обычно: не хватает зависимостей, занят порт или "
+                    "недоступна база). Исправь и нажми «Перезапустить».",
+                )
+                self._crash_times = []
+                return
             self.log(
                 "LAUNCHER",
-                f"Автовосстановление сервера через {RECOVER_DELAY} сек."
+                f"Автовосстановление сервера через {RECOVER_DELAY} сек. "
+                f"(падение {len(self._crash_times)}/{CRASH_LOOP_MAX} за "
+                f"{CRASH_LOOP_WINDOW} сек)",
             )
             threading.Thread(
                 target=self._delayed_restart_server,
@@ -890,6 +940,7 @@ class ProcessManager:
 
     def restart_server(self):
         self.log("LAUNCHER", "Перезапуск Kuvion API...")
+        self._crash_times = []   # ручной перезапуск сбрасывает счётчик падений
         self.stop_server()
         time.sleep(1)
         self.start_server()

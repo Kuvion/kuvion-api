@@ -1,10 +1,14 @@
 """Модуль players (ядро): источники-плееры, озвучки, ссылки, прогресс просмотра.
 
-Реестр = SRC_ALL фронта (kuvion.github.io /title/):
-  alloha (native, fallback iframe), kodik (native, fallback iframe),
-  anilibria (native, hls), veoveo/turbo/collaps/gencit/videoseed (iframe, caps).
-Решение пользователя: Kodik пока встроиваем iframe (наш метод потока позже),
-Anilibria шлёт прямой HLS — играем в собственном плеере фронта.
+Правило (решение владельца): ВСЕ плееры встраиваются своим iframe,
+кроме Anilibria — её прямой HLS играет собственный плеер сайта.
+
+Реестр (SRC_ALL фронта, kuvion.github.io /title/):
+  alloha/kodik/kinobox/veoveo/turbo/collaps/gencit/videoseed — iframe,
+  anilibria — native, hls (наш плеер).
+Kinobox не хранит ссылок в title_players: он доступен любой карточке,
+у которой есть ID Кинопоиска (внешний мост как в старой версии —
+window.kinobox + search.kinopoisk).
 """
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -14,18 +18,24 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import CurrentUser, DbDep, OptionalUser
 from app.core.config import get_settings
 from app.core.errors import ApiError
+from app.models.catalog import ExternalId
 from app.models.players import PlayerSource, TitlePlayer, Translation, WatchProgress
 
 router = APIRouter(tags=["players"])
 
-# Стартовый реестр источников (приоритет: меньше — раньше в списке)
+# Стартовый реестр источников (приоритет: меньше — раньше в списке).
+# Правило: все — iframe; anilibria — наш плеер (kind=hls).
+# kinobox — встраивается скриптом kinobox.js по ID Кинопоиска.
 SEED_SOURCES = [
-    {"id": "alloha", "name": "Alloha", "native": True, "kind": "api",
-     "has_fallback": True, "priority": 10, "hue": "#22D3EE",
+    {"id": "alloha", "name": "Alloha", "native": False, "kind": "iframe",
+     "has_fallback": False, "priority": 10, "hue": "#22D3EE",
      "caps": {"seasons": True, "eps": True, "voice": True}},
-    {"id": "kodik", "name": "Kodik", "native": True, "kind": "iframe",
-     "has_fallback": True, "priority": 20, "hue": "#818CF8",
+    {"id": "kodik", "name": "Kodik", "native": False, "kind": "iframe",
+     "has_fallback": False, "priority": 20, "hue": "#818CF8",
      "caps": {"seasons": True, "eps": True, "voice": True}},
+    {"id": "kinobox", "name": "Kinobox", "native": False, "kind": "kinobox",
+     "has_fallback": False, "priority": 25, "hue": "#F472B6",
+     "caps": {"seasons": False, "eps": False, "voice": False}},
     {"id": "anilibria", "name": "Anilibria", "native": True, "kind": "hls",
      "has_fallback": False, "priority": 30, "hue": None,
      "caps": {"seasons": True, "eps": True, "voice": True}},
@@ -46,9 +56,13 @@ SEED_SOURCES = [
      "caps": {"seasons": True, "eps": True, "voice": True}},
 ]
 
+# Поля реестра, которые поддерживаются актуальными при каждом старте
+# (правило «все iframe кроме anilibria» должно доезжать до готовой базы)
+_MUTABLE_SOURCE_FIELDS = ("name", "native", "kind", "has_fallback", "priority", "hue", "caps")
+
 
 async def seed_player_sources() -> None:
-    """Заполняет реестр источников при первом старте (идемпотентно)."""
+    """Заполняет/обновляет реестр источников при старте (идемпотентно)."""
     from app.core.db import get_sessionmaker
 
     async with get_sessionmaker()() as db:
@@ -56,6 +70,14 @@ async def seed_player_sources() -> None:
             existing = await db.get(PlayerSource, src["id"])
             if existing is None:
                 db.add(PlayerSource(**src))
+            else:
+                changed = False
+                for field in _MUTABLE_SOURCE_FIELDS:
+                    if field in src and getattr(existing, field) != src[field]:
+                        setattr(existing, field, src[field])
+                        changed = True
+                if changed:
+                    existing.enabled = True
         await db.commit()
 
 
@@ -126,6 +148,24 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
             slot["seasons"].add(link.season)
         if link.translation:
             slot["voices"].add(link.translation.title)
+
+    # Kinobox — виртуальный источник: доступен любой карточке, у которой
+    # есть ID Кинопоиска (мост external_ids, как в старой версии).
+    # Сезоны/серии/озвучки у него свои — переключатели не нужны.
+    if "kinobox" not in by_src:
+        kp_row = await db.scalar(
+            select(ExternalId).where(
+                ExternalId.title_id == title_id, ExternalId.source == "kinopoisk"
+            )
+        )
+        kb_src = await db.get(PlayerSource, "kinobox")
+        if kp_row and kb_src and kb_src.enabled:
+            by_src["kinobox"] = {
+                "id": "kinobox", "name": kb_src.name, "native": kb_src.native,
+                "kind": "kinobox", "fallback": kb_src.has_fallback, "hue": kb_src.hue,
+                "caps": kb_src.caps, "seasons": set(), "voices": set(),
+            }
+
     # порядок — по приоритету из настроек (Alloha → Kodik → …)
     priority = [p.strip() for p in get_settings().player_priority.split(",")]
     items = sorted(by_src.values(), key=lambda s: priority.index(s["id"]) if s["id"] in priority else 999)
@@ -141,18 +181,35 @@ class ResolveIn(BaseModel):
     season: int | None = None
     episode: int | None = None
     voice: str | None = None  # название озвучки
+    quality: str | None = None  # fhd | hd | sd (Anilibria; пусто = hd)
 
 
 @router.post("/players/resolve")
 async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
-    """Ссылка для конкретной серии/озвучки: {kind: iframe|hls, url}.
+    """Ссылка для конкретной серии/озвучки: {kind: iframe|hls|kinobox, url}.
 
     Публичный эндпоинт (OptionalUser): просмотр без входа — как на
     старом Kuvion; прогресс (PUT /players/progress/…) требует входа.
-    Alloha/Kodik: пока iframe (наш сбор потока — следующим этапом).
-    Anilibria: url в title_players может быть alias/id релиза — тогда HLS
-    серии запрашивается у провайдера на лету (кэшировать будем позже).
+    • iframe — у всех внешних плееров (правило «все iframe»);
+    • hls — Anilibria: url может быть alias/id релиза, тогда .m3u8 серии
+      запрашивается у провайдера (quality: fhd|hd|sd);
+    • kinobox — фронт грузит kinobox.js и ищет по ID Кинопоиска
+      (передаём kinopoisk_id — он уже есть в external_ids).
     """
+    # Kinobox: отдельный случай — ссылки в базе не хранятся, источник
+    # виртуальный и работает по ID Кинопоиска тайтла
+    if data.source == "kinobox":
+        row = await db.scalar(
+            select(ExternalId).where(
+                ExternalId.title_id == data.title_id,
+                ExternalId.source == "kinopoisk",
+            )
+        )
+        if not row:
+            raise ApiError("not_found", "У тайтла нет ID Кинопоиска — Kinobox недоступен", 404)
+        return {"kind": "kinobox", "url": f"kinopoisk:{row.value}",
+                "kinopoisk_id": row.value, "voice": None}
+
     rows = await db.scalars(
         select(TitlePlayer)
         .options(selectinload(TitlePlayer.translation))
@@ -183,12 +240,16 @@ async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
         if provider is None:
             raise ApiError("no_stream", "Провайдер Anilibria недоступен", 503)
         episode = data.episode or 1
-        m3u8 = await provider.hls_for_episode(url, episode)
+        quality = (data.quality or "hd").lower()
+        if quality not in ("fhd", "hd", "sd"):
+            quality = "hd"
+        m3u8 = await provider.hls_for_episode(url, episode, quality)
         if not m3u8:
             raise ApiError("not_found", f"Серия {episode} не найдена у Anilibria", 404)
         url = m3u8
 
     return {"kind": link.kind, "url": url,
+            "quality": data.quality or None,
             "voice": link.translation.title if link.translation else None}
 
 

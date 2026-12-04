@@ -70,11 +70,15 @@ Interactive-документация: `/api/docs` (Swagger).
 
 ## Плееры
 
+Правило встраивания: ВСЕ плееры — внешний iframe; Kinobox —
+скрипт kinobox.js (ищет по ID Кинопоиска); и ТОЛЬКО Anilibria (kind=hls)
+играет в собственном плеере сайта (kuvion.github.io /title/).
+
 | Метод | Путь | Описание |
 |---|---|---|
 | GET | `/players/sources` | реестр источников (приоритет, native/fallback, caps) |
-| GET | `/titles/{id}/players` | доступные источники тайтла: сезоны, озвучки (авторизация) |
-| POST | `/players/resolve` | `{title_id, source, season?, episode?, voice?}` → `{kind: iframe|hls, url, voice}`; для Anilibria m3u8 запрашивается на лету |
+| GET | `/titles/{id}/players` | доступные источники тайтла: сезоны, озвучки (без входа). Kinobox — виртуальный: появляется у любой карточки с ID Кинопоиска |
+| POST | `/players/resolve` | `{title_id, source, season?, episode?, voice?, quality?}` → `{kind: iframe|hls|kinobox, url, voice}`; для Anilibria m3u8 запрашивается на лету (quality: fhd|hd|sd); для kinobox — `{kinopoisk_id}` |
 | GET | `/players/anilibria/{release_id}/{episode}?quality=fhd|hd|sd` | прямой HLS серии |
 | GET/PUT | `/players/progress/{title_id}` | «вы остановились»: source, season, ep, voice, pct |
 

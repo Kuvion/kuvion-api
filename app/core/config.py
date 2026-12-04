@@ -27,6 +27,9 @@ KEYS_MAP = {
     "kinopoisk_token": "kinopoisk_token",
     "kodik": "kodik_token",
     "kodik_token": "kodik_token",
+    "tmdb": "tmdb_token",
+    "tmdb_token": "tmdb_token",
+    "tmdb_api_key": "tmdb_token",
     "github": "github_token",
     "github_token": "github_token",
     "google_client_id": "google_client_id",
@@ -90,7 +93,11 @@ class Settings(BaseSettings):
     kodik_base: str = "https://kodik-api.com"
     kodik_proxy: str = ""            # например http://127.0.0.1:7890, если kodik-api недоступен напрямую
     kinopoisk_token: str = ""        # один или несколько ключей через запятую (пул с ротацией)
-    player_priority: str = "alloha,kodik,anilibria,veoveo,collaps,videoseed,turbo,gencit"
+    tmdb_token: str = ""             # TMDB (v3 api_key) — главная страница и наполнение каталога
+    tmdb_base: str = "https://api.themoviedb.org/3"
+    tmdb_language: str = "ru-RU"      # язык карточек TMDB
+    tmdb_proxy: str = ""             # например http://127.0.0.1:7890, если TMDB недоступен напрямую
+    player_priority: str = "alloha,kodik,kinobox,anilibria,veoveo,collaps,videoseed,turbo,gencit"
     shikimori_app_name: str = "Kuvion"
     shikimori_base: str = "https://shikimori.io/api"   # .io и .one — одно и то же API
     anilibria_base: str = "https://aniliberty.top/api/v1"  # v3 (api.anilibria.tv) отключена (410)

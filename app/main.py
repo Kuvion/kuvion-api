@@ -3,6 +3,7 @@
 Запуск: uvicorn app.main:app --host 0.0.0.0 --port 8000
 Или через лаунчер: python scripts/launcher.py
 """
+import asyncio
 import inspect
 from contextlib import asynccontextmanager
 
@@ -24,7 +25,25 @@ async def lifespan(_app: FastAPI):
     from app.modules.players import seed_player_sources
 
     await seed_player_sources()
+
+    # каталог пуст + задан ключ TMDB → наполняем главную в фоне
+    # (списки как в старой версии: тренды/популярное/топы/новинки/аниме).
+    # Не блокирует запуск; при заполненном каталоге ничего не делает.
+    tmdb_task = None
+    try:
+        from app.core.config import get_settings as _cfg
+
+        if _cfg().tmdb_token:
+            from app.services.tmdb_seed import seed_if_empty
+
+            tmdb_task = asyncio.create_task(seed_if_empty())
+    except Exception as _ex:  # noqa: BLE001 — сеялка не должна ронять старт
+        print(f"[kuvion] TMDB-автозапуск пропущен: {_ex}", flush=True)
+
     yield
+    if tmdb_task is not None and not tmdb_task.done():
+        tmdb_task.cancel()
+
     # закрываем HTTP-клиенты внешних провайдеров, если они создавались
     from app.modules.players import close_providers
 

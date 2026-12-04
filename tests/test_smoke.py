@@ -148,11 +148,21 @@ async def run() -> None:
 
             # плееры
             r = await client.get("/api/v1/players/sources")
-            assert [s["id"] for s in r.json()["items"]][:3] == ["alloha", "kodik", "anilibria"]
+            assert [s["id"] for s in r.json()["items"]][:4] == [
+                "alloha", "kodik", "kinobox", "anilibria"], r.text
             r = await client.get(f"/api/v1/titles/{tid}/players", headers=auth)
             srcs = {s["id"]: s for s in r.json()["items"]}
             assert "kodik" in srcs and "anilibria" in srcs, srcs
             assert "AniDUB" in srcs["kodik"]["voices"], srcs
+
+            # kinobox — виртуальный источник по ID Кинопоиска (как в старой версии)
+            assert "kinobox" in srcs, srcs
+            assert srcs["kinobox"]["kind"] == "kinobox", srcs["kinobox"]
+            r = await client.post("/api/v1/players/resolve", headers=auth, json={
+                "title_id": tid, "source": "kinobox"})
+            assert r.status_code == 200, r.text
+            kb = r.json()
+            assert kb["kind"] == "kinobox" and kb["kinopoisk_id"] == "77044", kb
 
             # resolve: anilibria HLS
             r = await client.post("/api/v1/players/resolve", headers=auth, json={

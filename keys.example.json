@@ -4,6 +4,8 @@
   "kinopoisk": [],
   "_kodik": "Kodik: не обязателен — при пустом значении публичный токен добывается автоматически",
   "kodik": "",
+  "_tmdb": "TMDB (themoviedb.org) v3 API Key — им строится главная страница и наполняется каталог (тренды/популярное/топы). Без него сайт работает на данных из базы",
+  "tmdb": "",
   "_github": "GitHub fine-grained PAT с правом записи в Kuvion/kuvion.github.io — лаунчер публикует адрес API в api-url.json",
   "github": "",
   "_google": "Google OAuth (необязательно): Client ID и Client Secret из Google Cloud Console",
