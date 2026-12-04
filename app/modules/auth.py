@@ -31,6 +31,7 @@ class RegisterIn(BaseModel):
 
 class LoginIn(BaseModel):
     email: str  # email ИЛИ ник (старый сайт логинился по нику)
+    password: str
 
 
 @router.post("/login")

@@ -3,6 +3,7 @@
 Запуск: uvicorn app.main:app --host 0.0.0.0 --port 8000
 Или через лаунчер: python scripts/launcher.py
 """
+import inspect
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -38,14 +39,17 @@ def create_app() -> FastAPI:
     # а локальный API — на http://127.0.0.1:8000. Chrome на такой запрос
     # присылает preflight с Access-Control-Request-Private-Network и без
     # разрешающего заголовка блокирует запрос (Private/Local Network Access).
-    app.add_middleware(
-        CORSMiddleware,
+    # starlette ≥0.50 параметр убрал (PNA уступил место Local Network
+    # Access-разрешению в самом браузере) — включаем только если поддерживается.
+    cors_kwargs = dict(
         allow_origins=cfg.cors_list,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
-        allow_private_network=True,
     )
+    if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+        cors_kwargs["allow_private_network"] = True
+    app.add_middleware(CORSMiddleware, **cors_kwargs)
 
     include_modules()
     app.include_router(api)
