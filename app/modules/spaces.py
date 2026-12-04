@@ -70,8 +70,10 @@ def space_card(t: Title, status: str | None = None) -> dict:
         "added": t.created_at.date().isoformat() if t.created_at else None,
         "desc": t.description,
     }
-    if t.countries:
-        card["country"] = [c.name_ru for c in t.countries]
+    # страна — всегда список (может быть пустым): фронт делает
+    # t.country.some(...) / t.country.includes(...) и падает с
+    # TypeError, если ключа нет у тайтла без стран
+    card["country"] = [c.name_ru for c in t.countries]
     if status:
         card["status"] = status
     return card
@@ -384,7 +386,12 @@ async def space_colls(db, user) -> dict:
         .where(Collection.is_public.is_(True))
         .order_by(desc(Collection.id)).limit(20)
     )
-    demo = [await _collection_card(db, c, posters := {}) for c in public_rows]
+    # posters инициализируется ДО цикла: раньше тут был walrus внутри
+    # list comprehension, и при пустой выдаче (в базе нет публичных
+    # подборок) тело цикла не выполнялось ни разу — переменная не
+    # связывалась и return падал с UnboundLocalError
+    posters: dict[str, str] = {}
+    demo = [await _collection_card(db, c, posters) for c in public_rows]
     seed = []
     if user:
         seed_rows = await db.scalars(

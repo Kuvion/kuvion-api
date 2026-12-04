@@ -11,7 +11,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from app.api.deps import CurrentUser, DbDep
+from app.api.deps import CurrentUser, DbDep, OptionalUser
 from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.models.players import PlayerSource, TitlePlayer, Translation, WatchProgress
@@ -101,9 +101,11 @@ async def sources(db: DbDep):
 # ---------- источники тайтла ----------
 
 @router.get("/titles/{title_id}/players")
-async def title_players(title_id: int, db: DbDep, user: CurrentUser):
+async def title_players(title_id: int, db: DbDep, user: OptionalUser):
     """Что доступно по тайтлу: источники + сезоны + озвучки (для дропдаунов плеера).
 
+    Публичный эндпоинт (OptionalUser): смотреть можно без входа —
+    авторизация нужна только для сохранения прогресса просмотра.
     Ответ собирается из title_players:
       sources: [{id, name, native, kind, fallback, hue, seasons: [n], voices: [названия]}]
     """
@@ -142,9 +144,11 @@ class ResolveIn(BaseModel):
 
 
 @router.post("/players/resolve")
-async def resolve(data: ResolveIn, db: DbDep, user: CurrentUser):
+async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
     """Ссылка для конкретной серии/озвучки: {kind: iframe|hls, url}.
 
+    Публичный эндпоинт (OptionalUser): просмотр без входа — как на
+    старом Kuvion; прогресс (PUT /players/progress/…) требует входа.
     Alloha/Kodik: пока iframe (наш сбор потока — следующим этапом).
     Anilibria: url в title_players может быть alias/id релиза — тогда HLS
     серии запрашивается у провайдера на лету (кэшировать будем позже).
