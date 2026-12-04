@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Kuvion launcher: бэкенд + Cloudflare Tunnel + публикация api-url.json.
+"""Kuvion launcher (консольный): бэкенд + Cloudflare Tunnel + публикация api-url.json.
+
+Самонастраивающееся окружение:
+  0. Если запущен НЕ из .venv — создаёт .venv, ставит зависимости
+     (pip install -r requirements.txt) и перезапускает себя из него.
+     База: если PostgreSQL из DATABASE_URL не отвечает, поднимает
+     портативный кластер local\\pgsql16 (pg_ctl), а на выходе гасит его.
 
 Что делает:
   1. Поднимает quick-tunnel Cloudflare (cloudflared tunnel --url ...) и получает
@@ -11,32 +17,168 @@
 
 Формат api-url.json: {"apiUrl": "https://...", "updatedAt": "ISO", "version": 1}
 
-Запуск:  python scripts/launcher.py          (нужен .env, см. .env.example)
+Запуск:  python scripts/launcher.py          (.env не обязателен — создастся из примера)
 """
 import asyncio
-import base64
-import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import httpx  # noqa: E402
-
-from app.core.config import get_settings  # noqa: E402
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+
+# True, если портативный PostgreSQL подняли мы (тогда погасим на выходе)
+DB_STARTED_BY_US = False
 
 
 def log(msg: str) -> None:
     print(f"[launcher {datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def _tcp_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _venv_python() -> Path:
+    sub = "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    return ROOT / ".venv" / sub
+
+
+def bootstrap_venv() -> None:
+    """Гарантирует, что скрипт работает из .venv с зависимостями проекта.
+
+    Если .venv нет — создаёт текущим Python; если зависимостей нет — ставит
+    из requirements.txt; если запущены не из .venv — перезапускает себя.
+    Без этого uvicorn стартует системным Python без pydantic_settings и падает.
+    """
+    venv_py = _venv_python()
+    in_venv = (
+        venv_py.exists()
+        and Path(sys.executable).resolve() == venv_py.resolve()
+    )
+
+    if not venv_py.exists():
+        log(".venv не найден — создаю (один раз)...")
+        subprocess.run(
+            [sys.executable, "-m", "venv", str(ROOT / ".venv")], check=True
+        )
+
+    try:
+        r = subprocess.run(
+            [str(venv_py), "-c",
+             "import pydantic_settings, uvicorn, fastapi, httpx, sqlalchemy"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deps_ok = r.returncode == 0
+    except OSError:
+        deps_ok = False
+
+    if not deps_ok:
+        log("Ставлю зависимости в .venv (до 3 минут, один раз)...")
+        # без -q: прогресс установки виден в консоли (при ошибке pip
+        # печатает причины — их видно сразу, а не «упало и почему — неизвестно»)
+        r = subprocess.run(
+            [str(venv_py), "-m", "pip", "install", "-r",
+             str(ROOT / "requirements.txt")],
+        )
+        if r.returncode != 0:
+            sys.exit(f"ОШИБКА: pip install завершился с кодом {r.returncode} — "
+                     "см. сообщения выше (частые причины: нет интернета, "
+                     "путь с не-ASCII символами, старый pip — попробуй "
+                     f'"{venv_py} -m pip install -U pip" и повтори запуск')
+
+    if not in_venv:
+        log(f"Перезапускаюсь из .venv: {venv_py}")
+        os.execv(str(venv_py),
+                 [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
+def ensure_env_file() -> None:
+    """.env нет — создаём из .env.example (первый запуск в новой папке)."""
+    env, example = ROOT / ".env", ROOT / ".env.example"
+    if env.exists() or not example.exists():
+        return
+    shutil.copyfile(example, env)
+    log("ВНИМАНИЕ: .env создан из .env.example — проверь DATABASE_URL, "
+        "SECRET_KEY и PORT, если что-то не заведётся")
+
+
+def ensure_database() -> bool:
+    """True — база из DATABASE_URL доступна.
+
+    Если локальный PostgreSQL не отвечает, поднимаем портативный кластер
+    local\\pgsql16 (как start-kuvion.cmd / launcher.pyw).
+    """
+    global DB_STARTED_BY_US
+    url = get_settings().database_url
+    if url.startswith("sqlite"):
+        return True
+    m = re.match(r"^[a-zA-Z+]+://[^/@]+@([^/:]+):(\d+)", url)
+    if not m:
+        return True  # не разобрать — пусть бэкенд сам разбирается
+    host, port = m.group(1), int(m.group(2))
+    if _tcp_open(host, port):
+        return True
+
+    exe = "pg_ctl.exe" if os.name == "nt" else "pg_ctl"
+    pg_ctl = ROOT / "local" / "pgsql16" / "pgsql" / "bin" / exe
+    pgdata = ROOT / "local" / "pgdata"
+
+    if not (pg_ctl.exists() and pgdata.exists()):
+        log(f"ОШИБКА: БД {host}:{port} не отвечает, а портативный "
+            "PostgreSQL (local\\pgsql16) не найден.")
+        log("         Подними базу (README: Вариант A/B/C) или проверь "
+            "DATABASE_URL в .env")
+        return False
+
+    log(f"БД {host}:{port} не отвечает — поднимаю портативный PostgreSQL...")
+    subprocess.run(
+        [str(pg_ctl), "-D", str(pgdata), "-l", str(pgdata / "server.log"),
+         "-t", "30", "-w", "start"],
+        check=False,
+    )
+    if not _tcp_open(host, port):
+        log(f"ОШИБКА: PostgreSQL не поднялся — см. {pgdata / 'server.log'}")
+        return False
+    DB_STARTED_BY_US = True
+    log("PostgreSQL запущен (данные: local\\pgdata)")
+    return True
+
+
+def stop_database() -> None:
+    """Гасим портативный PostgreSQL, только если поднимали его сами."""
+    global DB_STARTED_BY_US
+    if not DB_STARTED_BY_US:
+        return
+    exe = "pg_ctl.exe" if os.name == "nt" else "pg_ctl"
+    pg_ctl = ROOT / "local" / "pgsql16" / "pgsql" / "bin" / exe
+    pgdata = ROOT / "local" / "pgdata"
+    subprocess.run(
+        [str(pg_ctl), "-D", str(pgdata), "-m", "fast", "stop"], check=False
+    )
+    log("PostgreSQL остановлен (данные в local\\pgdata целы)")
+    DB_STARTED_BY_US = False
+
+
+# --- важно: вызывается ДО импорта httpx/app — им нужны зависимости из .venv ---
+bootstrap_venv()
+
+import httpx  # noqa: E402
+
+from app.core.config import get_settings  # noqa: E402
 
 
 def find_cloudflared() -> str:
@@ -113,8 +255,13 @@ async def wait_health(port: int, timeout: float = 60.0) -> bool:
 
 
 async def main() -> None:
+    ensure_env_file()
     cfg = get_settings()
     port = cfg.port
+
+    if not ensure_database():
+        sys.exit(1)
+
     cloudflared = find_cloudflared()
 
     # 1) туннель (бэкенда ещё нет — cloudflared будет отдавать 502, это нормально)
@@ -125,7 +272,7 @@ async def main() -> None:
     backend = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app",
          "--host", "127.0.0.1", "--port", str(port)],
-        cwd=Path(__file__).resolve().parent.parent, env=env,
+        cwd=str(ROOT), env=env,
     )
     log(f"бэкенд запускается на 127.0.0.1:{port} ...")
     if not await wait_health(port):
@@ -167,6 +314,7 @@ async def main() -> None:
         for p in (backend, tunnel_proc):
             if p.poll() is None:
                 p.kill()
+        stop_database()
         log("остановлено")
 
 
