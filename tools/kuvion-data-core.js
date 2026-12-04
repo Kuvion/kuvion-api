@@ -83,6 +83,30 @@ function call(space,params){
 function urlParam(name){
   try{return new URLSearchParams(location.search).get(name)||''}catch(e){return ''}
 }
+/* ---------- запросы вне пространств (плееры и др.) ----------
+   Тот же адрес и токен, но путь передаётся целиком. Ошибки
+   бэкенда приходят в формате {"error":{"code","message"}} —
+   вытаскиваем message, чтобы тосты были внятными */
+function callApi(path,opts){
+  opts=opts||{};
+  return findBase().then(function(base){
+    var headers={};
+    if(opts.method&&opts.body)headers['Content-Type']='application/json';
+    var tok=authToken();
+    if(tok)headers.Authorization='Bearer '+tok;
+    return fetch(base+path,{method:opts.method||'GET',headers:headers,
+      body:opts.body?JSON.stringify(opts.body):undefined})
+      .then(function(r){
+        return r.json().catch(function(){return null}).then(function(j){
+          if(!r.ok){
+            var msg=(j&&j.error&&j.error.message)||(j&&j.detail)||('HTTP '+r.status);
+            throw new Error(msg);
+          }
+          return j;
+        });
+      });
+  });
+}
 function loadSpace(space,params){
   return call(space,params).then(function(data){
     live=true;
@@ -114,7 +138,11 @@ var api={
   profile:function(){return loadSpace('profile')},
   settings:function(){return loadSpace('settings')},
   plus:function(){return loadSpace('plus')},
-  colls:function(){return loadSpace('colls')}
+  colls:function(){return loadSpace('colls')},
+  /* плееры тайтла и ссылка на поток — вне пространств (callApi):
+     доступны без входа, прогресс просмотра — отдельно */
+  players:function(id){return callApi('/api/v1/titles/'+encodeURIComponent(id)+'/players')},
+  resolve:function(data){return callApi('/api/v1/players/resolve',{method:'POST',body:data||{}})}
 };
 
 /* ---------- демо-база (снимок пространств) ---------- */
@@ -200,7 +228,7 @@ return {
   loadAssets:loadAssets,
   setApiUrl:setApiUrl,
   get mode(){return live?'live':'demo'},
-  version:'2.0 · live + демо-фолбэк',
+  version:'2.1 · live + демо-фолбэк (плееры из бэкенда)',
   _db:{}
 };
 })();
