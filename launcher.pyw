@@ -474,6 +474,7 @@ def hidden_creationflags():
         return 0
     return 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
+
 # ============================================================
 # АВТОЗАПУСК WINDOWS
 # ============================================================
@@ -517,7 +518,7 @@ def get_windows_autostart_command():
 
 
 def enable_windows_autostart(enabled: bool) -> bool:
-    """Автозапуск без администратора через HKCU\Run.
+    """Автозапуск без администратора через HKCU\\Run.
 
     Возвращает True при успехе. При ошибке её текст кладётся
     в AUTOSTART_ERROR, чтобы показать пользователю настоящую причину.
@@ -560,6 +561,7 @@ def enable_windows_autostart(enabled: bool) -> bool:
 
 def is_windows_autostart_enabled() -> bool:
     return get_windows_autostart_command() is not None
+
 
 # ============================================================
 # ИКОНКИ
