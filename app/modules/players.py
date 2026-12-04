@@ -3,12 +3,13 @@
 Правило (решение владельца): ВСЕ плееры встраиваются своим iframe,
 кроме Anilibria — её прямой HLS играет собственный плеер сайта.
 
-Реестр (SRC_ALL фронта, kuvion.github.io /title/):
-  alloha/kodik/kinobox/veoveo/turbo/collaps/gencit/videoseed — iframe,
-  anilibria — native, hls (наш плеер).
-Kinobox не хранит ссылок в title_players: он доступен любой карточке,
-у которой есть ID Кинопоиска (внешний мост как в старой версии —
-window.kinobox + search.kinopoisk).
+Kinobox — НЕ плеер, а агрегатор: по ID Кинопоиска/IMDb тайтла его API
+отдаёт список встроенных внешних плееров (Alloha, Veoveo, Turbo,
+Collaps, ...). Каждый из них попадает в список выбора плеера
+отдельным пунктом и встраивается своим iframe (озвучки агрегатора
+превращаются в пункты дропдауна «Озвучка»). Источник, найденный у
+Kinobox, заменяет одноимённую строку из title_players — ссылки
+агрегатора токенизированы и всегда свежие.
 """
 from fastapi import APIRouter
 from pydantic import BaseModel
@@ -25,7 +26,8 @@ router = APIRouter(tags=["players"])
 
 # Стартовый реестр источников (приоритет: меньше — раньше в списке).
 # Правило: все — iframe; anilibria — наш плеер (kind=hls).
-# kinobox — встраивается скриптом kinobox.js по ID Кинопоиска.
+# kinobox здесь нет и не должно быть: это агрегатор, а не плеер —
+# его встроенные плееры приходят в списке тайтла динамически.
 SEED_SOURCES = [
     {"id": "alloha", "name": "Alloha", "native": False, "kind": "iframe",
      "has_fallback": False, "priority": 10, "hue": "#22D3EE",
@@ -33,9 +35,6 @@ SEED_SOURCES = [
     {"id": "kodik", "name": "Kodik", "native": False, "kind": "iframe",
      "has_fallback": False, "priority": 20, "hue": "#818CF8",
      "caps": {"seasons": True, "eps": True, "voice": True}},
-    {"id": "kinobox", "name": "Kinobox", "native": False, "kind": "kinobox",
-     "has_fallback": False, "priority": 25, "hue": "#F472B6",
-     "caps": {"seasons": False, "eps": False, "voice": False}},
     {"id": "anilibria", "name": "Anilibria", "native": True, "kind": "hls",
      "has_fallback": False, "priority": 30, "hue": None,
      "caps": {"seasons": True, "eps": True, "voice": True}},
@@ -95,6 +94,9 @@ def get_player_provider(name: str):
         elif name == "kodik":
             from app.providers.kodik import KodikProvider
             _providers[name] = KodikProvider()
+        elif name == "kinobox":
+            from app.providers.kinobox import KinoboxProvider
+            _providers[name] = KinoboxProvider()
         else:
             return None
     return _providers[name]
@@ -120,6 +122,31 @@ async def sources(db: DbDep):
     } for s in rows]}
 
 
+# ---------- агрегатор Kinobox ----------
+
+async def _kinobox_players(db, title_id: int) -> list[dict]:
+    """Плееры тайтла из Kinobox: по ID Кинопоиска, при его отсутствии — IMDb.
+
+    Возвращает [{type, iframeUrl, translations[]}]. Ошибки зеркала
+    проглатываются провайдером (пустой список, короткий кэш).
+    """
+    if not get_settings().kinobox_enabled:
+        return []
+    rows = await db.scalars(
+        select(ExternalId).where(
+            ExternalId.title_id == title_id,
+            ExternalId.source.in_(("kinopoisk", "imdb")),
+        )
+    )
+    ext = {e.source: str(e.value).strip() for e in rows}
+    if not ext:
+        return []
+    provider = get_player_provider("kinobox")
+    if provider is None:
+        return []
+    return await provider.players_for(ext.get("kinopoisk"), ext.get("imdb"))
+
+
 # ---------- источники тайтла ----------
 
 @router.get("/titles/{title_id}/players")
@@ -128,8 +155,12 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
 
     Публичный эндпоинт (OptionalUser): смотреть можно без входа —
     авторизация нужна только для сохранения прогресса просмотра.
-    Ответ собирается из title_players:
-      sources: [{id, name, native, kind, fallback, hue, seasons: [n], voices: [названия]}]
+    Список собирается из двух мест:
+      1. title_players — ссылки, сохранённые в базе (миграция старого
+         каталога: kodik/anilibria);
+      2. агрегатор Kinobox — по ID Кинопоиска/IMDb отдаёт встроенные
+         плееры (Alloha, Veoveo, Turbo, Collaps, ...) с озвучками;
+         каждый — отдельный пункт списка, встраивается своим iframe.
     """
     rows = await db.execute(
         select(TitlePlayer, PlayerSource)
@@ -149,26 +180,29 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
         if link.translation:
             slot["voices"].add(link.translation.title)
 
-    # Kinobox — виртуальный источник: доступен любой карточке, у которой
-    # есть ID Кинопоиска (мост external_ids, как в старой версии).
-    # Сезоны/серии/озвучки у него свои — переключатели не нужны.
-    if "kinobox" not in by_src:
-        kp_row = await db.scalar(
-            select(ExternalId).where(
-                ExternalId.title_id == title_id, ExternalId.source == "kinopoisk"
-            )
-        )
-        kb_src = await db.get(PlayerSource, "kinobox")
-        if kp_row and kb_src and kb_src.enabled:
-            by_src["kinobox"] = {
-                "id": "kinobox", "name": kb_src.name, "native": kb_src.native,
-                "kind": "kinobox", "fallback": kb_src.has_fallback, "hue": kb_src.hue,
-                "caps": kb_src.caps, "seasons": set(), "voices": set(),
-            }
+    # Kinobox — агрегатор: его встроенные плееры становятся источниками
+    # тайтла. Одноимённая строка из title_players заменяется (ссылка
+    # агрегатора свежее), озвучки — в дропдаун «Озвучка».
+    kb_players = await _kinobox_players(db, title_id)
+    for p in kb_players:
+        sid = (p["type"] or "").lower()
+        if not sid:
+            continue
+        voices = sorted({t["name"] for t in p["translations"]})
+        by_src[sid] = {
+            "id": sid, "name": p["type"], "native": False, "kind": "iframe",
+            "fallback": False, "hue": (by_src.get(sid) or {}).get("hue"),
+            "caps": {"seasons": False, "eps": False, "voice": bool(voices)},
+            "seasons": set(), "voices": set(voices),
+        }
 
-    # порядок — по приоритету из настроек (Alloha → Kodik → …)
+    # порядок — по приоритету из настроек (Alloha → Kodik → …);
+    # неизвестные агрегатору плееры — в конце по алфавиту
     priority = [p.strip() for p in get_settings().player_priority.split(",")]
-    items = sorted(by_src.values(), key=lambda s: priority.index(s["id"]) if s["id"] in priority else 999)
+    items = sorted(
+        by_src.values(),
+        key=lambda s: priority.index(s["id"]) if s["id"] in priority else 999,
+    )
     for s in items:
         s["seasons"] = sorted(s["seasons"])
         s["voices"] = sorted(s["voices"])
@@ -186,30 +220,30 @@ class ResolveIn(BaseModel):
 
 @router.post("/players/resolve")
 async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
-    """Ссылка для конкретной серии/озвучки: {kind: iframe|hls|kinobox, url}.
+    """Ссылка для конкретной серии/озвучки: {kind: iframe|hls, url}.
 
     Публичный эндпоинт (OptionalUser): просмотр без входа — как на
     старом Kuvion; прогресс (PUT /players/progress/…) требует входа.
-    • iframe — у всех внешних плееров (правило «все iframe»);
+    • iframe — у всех внешних плееров, включая встроенные плееры
+       Kinobox (озвучка выбирается переводом агрегатора);
     • hls — Anilibria: url может быть alias/id релиза, тогда .m3u8 серии
-      запрашивается у провайдера (quality: fhd|hd|sd);
-    • kinobox — фронт грузит kinobox.js и ищет по ID Кинопоиска
-      (передаём kinopoisk_id — он уже есть в external_ids).
+      запрашивается у провайдера (quality: fhd|hd|sd).
     """
-    # Kinobox: отдельный случай — ссылки в базе не хранятся, источник
-    # виртуальный и работает по ID Кинопоиска тайтла
-    if data.source == "kinobox":
-        row = await db.scalar(
-            select(ExternalId).where(
-                ExternalId.title_id == data.title_id,
-                ExternalId.source == "kinopoisk",
-            )
-        )
-        if not row:
-            raise ApiError("not_found", "У тайтла нет ID Кинопоиска — Kinobox недоступен", 404)
-        return {"kind": "kinobox", "url": f"kinopoisk:{row.value}",
-                "kinopoisk_id": row.value, "voice": None}
+    # 1) встроенные плееры Kinobox: ссылка агрегатора + перевод-озвучка
+    kb_players = await _kinobox_players(db, data.title_id)
+    for p in kb_players:
+        if (p["type"] or "").lower() == (data.source or "").strip().lower():
+            url = p["iframeUrl"]
+            voice = None
+            if data.voice:
+                tr = next((t for t in p["translations"] if t["name"] == data.voice), None)
+                if tr is not None:
+                    url, voice = tr["iframeUrl"], tr["name"]
+            return {"kind": "iframe", "url": url,
+                    "quality": data.quality or None,
+                    "voice": voice, "kinobox": True}
 
+    # 2) ссылки из базы (миграция: kodik-iframe, anilibria-hls)
     rows = await db.scalars(
         select(TitlePlayer)
         .options(selectinload(TitlePlayer.translation))
@@ -255,7 +289,7 @@ async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
 
 @router.get("/players/anilibria/{release_id}/{episode}")
 async def anilibria_episode(release_id: str, episode: int, quality: str = "hd",
-                            user: CurrentUser = None, db: DbDep = None):
+                            user: OptionalUser = None, db: DbDep = None):
     """Прямой HLS (.m3u8) серии у Anilibria — для собственного плеера фронта.
     release_id — id или alias релиза (то, что хранится в title_players.url)."""
     provider = get_player_provider("anilibria")
