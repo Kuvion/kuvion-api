@@ -14,11 +14,14 @@
 Запуск (на машине со старой базой, при настроенном .env с DATABASE_URL):
   python -m scripts.import_legacy --db "F:\\сайт\\anime-site\\catalog.db" \
       [--cache-db "F:\\сайт\\anime-site\\cache.db"] [--with-staff] \
-      [--limit N] [--dry-run] [--batch 500]
+      [--limit N] [--dry-run] [--batch 500] [--reset]
 
 --with-staff: перенести людей (kp_staff, 25 546 строк) и составы (kp_title_staff,
 26 586) из cache.db в persons/roles. PII из cache.db не переносится — только
 профессиональные данные.
+
+--reset: очистить каталог перед заливкой. Без него импорт идемпотентен —
+записи, чей slug уже есть в базе, пропускаются.
 """
 import argparse
 import asyncio
@@ -32,15 +35,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import delete, func, select  # noqa: E402
 
 from app.core.db import create_all, get_sessionmaker  # noqa: E402
 from app.models.catalog import (  # noqa: E402
     Country, ExternalId, Genre, Person, Role, Title, TitleCountry, TitleGenre,
 )
 from app.models.players import TitlePlayer  # noqa: E402
+from app.modules.players import seed_player_sources  # noqa: E402
 from app.services.identity import build_slug  # noqa: E402
 from app.services.normalize import coarse_type, normalize_title  # noqa: E402
+
+# источники с частичным уникальным индексом (source, value):
+# повторный value пропускаем, иначе падает весь батч
+EXCLUSIVE_SOURCES = {"shikimori", "mal", "anilibria"}
 
 PROFESSION_RU = {
     "ACTOR": "Актёр", "DIRECTOR": "Режиссёр", "WRITER": "Сценарист",
@@ -76,27 +84,38 @@ def translit_handle(name: str) -> str:
 
 
 class GenreCache:
+    """Кэш жанров. Ключ — slug: «Драма» и «драма» считаются одним жанром.
+
+    Раньше кэш смотрел на точное имя, из-за чего в одном тайтле появлялись
+    два title_genres с одинаковым genre_id (PK падал на flush).
+    """
+
     def __init__(self, db):
         self.db = db
-        self.by_name: dict[str, Genre] = {}
+        self.by_key: dict[str, Genre] = {}
 
     async def get(self, name: str) -> Genre | None:
         name = (name or "").strip()
         if not name:
             return None
-        key = name.lower()
-        if key not in self.by_name:
-            genre = await self.db.scalar(select(Genre).where(Genre.name_ru == name))
+        key = (normalize_title(name)[:60] or name.lower())
+        if key not in self.by_key:
+            genre = await self.db.scalar(select(Genre).where(Genre.slug == key))
             if genre is None:
-                genre = Genre(slug=normalize_title(name)[:60] or key, name_ru=name,
-                              kind="title")
+                genre = Genre(slug=key, name_ru=name, kind="title")
                 self.db.add(genre)
                 await self.db.flush()
-            self.by_name[key] = genre
-        return self.by_name[key]
+            self.by_key[key] = genre
+        return self.by_key[key]
+
+    def reset(self) -> None:
+        """После отката savepoint ссылки в кэше недействительны."""
+        self.by_key.clear()
 
 
 class CountryCache:
+    """Кэш стран; сравнение регистронезависимое (countries.name_ru unique)."""
+
     def __init__(self, db):
         self.db = db
         self.by_name: dict[str, Country] = {}
@@ -107,7 +126,9 @@ class CountryCache:
             return None
         key = name.lower()
         if key not in self.by_name:
-            country = await self.db.scalar(select(Country).where(Country.name_ru == name))
+            country = await self.db.scalar(
+                select(Country).where(func.lower(Country.name_ru) == key)
+            )
             if country is None:
                 country = Country(name_ru=name)
                 self.db.add(country)
@@ -115,8 +136,12 @@ class CountryCache:
             self.by_name[key] = country
         return self.by_name[key]
 
+    def reset(self) -> None:
+        self.by_name.clear()
 
-async def import_title(db, row, genres_cache, countries_cache, stats) -> None:
+
+async def import_title(db, row, genres_cache, countries_cache, stats,
+                       seen_exclusive: set[tuple[str, str]]) -> None:
     canonical_id = row["canonical_id"]
     title_ru = (row["title"] or "").strip() or "Без названия"
     genres = parse_json_list(row["genres"])
@@ -187,17 +212,30 @@ async def import_title(db, row, genres_cache, countries_cache, stats) -> None:
         ext.append(("kodik", str(row["kodik_id"])))
     if row["anilibria_id"]:
         ext.append(("anilibria", str(row["anilibria_id"])))
+    added_ext = 0
+    new_exclusive: list[tuple[str, str]] = []
     for source, value in ext:
+        if source in EXCLUSIVE_SOURCES:
+            if (source, value) in seen_exclusive:
+                # тот же anilibria_id уже занят другим тайтлом
+                stats["dup_exclusive_ids"] += 1
+                continue
+            new_exclusive.append((source, value))
         db.add(ExternalId(title_id=title.id, source=source, value=value))
+        added_ext += 1
 
-    # жанры и страны
+    # жанры и страны (без повторов genre_id внутри одного тайтла)
+    seen_genres: set[int] = set()
     for name in genres[:8]:
         genre = await genres_cache.get(name)
-        if genre:
+        if genre and genre.id not in seen_genres:
+            seen_genres.add(genre.id)
             db.add(TitleGenre(title_id=title.id, genre_id=genre.id))
+    seen_countries: set[int] = set()
     for name in countries[:5]:
         country = await countries_cache.get(name)
-        if country:
+        if country and country.id not in seen_countries:
+            seen_countries.add(country.id)
             db.add(TitleCountry(title_id=title.id, country_id=country.id))
 
     # плееры
@@ -213,13 +251,16 @@ async def import_title(db, row, genres_cache, countries_cache, stats) -> None:
                            url=anilibria_ref))
 
     stats["titles"] += 1
-    stats["ext_ids"] += len(ext)
+    stats["ext_ids"] += added_ext
     if row["kodik_link"]:
         stats["kodik_links"] += 1
     if anilibria_ref:
         stats["anilibria"] += 1
     if visibility != "active":
         stats["pending_review"] += 1
+    # фиксируем занятые уникальные ID только после успешной вставки строки:
+    # при откате savepoint они снова свободны
+    seen_exclusive.update(new_exclusive)
 
 
 async def import_staff(db, cache_db_path: str, stats) -> None:
@@ -265,6 +306,16 @@ async def import_staff(db, cache_db_path: str, stats) -> None:
     conn.close()
 
 
+async def reset_catalog() -> None:
+    """Очистить каталог перед полной перезаливкой (--reset)."""
+    sessionmaker = get_sessionmaker()
+    async with sessionmaker() as db:
+        for model in (TitlePlayer, TitleGenre, TitleCountry, Role, ExternalId,
+                      Title, Genre, Country, Person):
+            await db.execute(delete(model))
+        await db.commit()
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description="Импорт старого catalog.db в kuvion-api")
     parser.add_argument("--db", required=True, help="путь к старому catalog.db")
@@ -273,6 +324,8 @@ async def main() -> None:
     parser.add_argument("--limit", type=int, default=0, help="импортировать только N записей (тест)")
     parser.add_argument("--batch", type=int, default=500, help="размер батча коммитов")
     parser.add_argument("--dry-run", action="store_true", help="без записи в БД (проверка маппинга)")
+    parser.add_argument("--reset", action="store_true",
+                        help="очистить каталог перед заливкой (полная перезаливка)")
     args = parser.parse_args()
 
     if args.with_staff and not args.cache_db:
@@ -285,6 +338,11 @@ async def main() -> None:
 
     if not args.dry_run:
         await create_all()
+        if args.reset:
+            await reset_catalog()
+            print("Таблицы очищены (--reset)")
+        # без реестра источников kodik/anilibria-ссылки падают по FK
+        await seed_player_sources()
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
@@ -294,33 +352,58 @@ async def main() -> None:
           f"{' (dry-run)' if args.dry_run else ''}")
 
     stats = {"titles": 0, "ext_ids": 0, "kodik_links": 0, "anilibria": 0,
-             "pending_review": 0, "persons": 0, "roles": 0}
+             "pending_review": 0, "persons": 0, "roles": 0,
+             "dup_exclusive_ids": 0, "skipped": 0}
+    processed = 0
     started = datetime.now()
 
     sessionmaker = get_sessionmaker()
     async with sessionmaker() as db:
+        existing_slugs: set[str] = set()
+        if not args.dry_run:
+            existing_slugs = {s for s in (await db.execute(select(Title.slug))).scalars()}
+        seen_exclusive: set[tuple[str, str]] = set()
+        if not args.dry_run:
+            rows = await db.execute(
+                select(ExternalId.source, ExternalId.value)
+                .where(ExternalId.source.in_(EXCLUSIVE_SOURCES))
+            )
+            seen_exclusive = {(s, v) for s, v in rows.all()}
         genres_cache = GenreCache(db)
         countries_cache = CountryCache(db)
         cursor = conn.execute("SELECT * FROM title_catalog")
         batch_no = 0
         for row in cursor:
-            if stats["titles"] >= limit:
+            if processed >= limit:
                 break
-            try:
-                await import_title(db, row, genres_cache, countries_cache, stats)
-            except Exception as ex:  # noqa: BLE001 — одна битая запись не роняет импорт
-                print(f"  ! {row['canonical_id']}: {ex}", file=sys.stderr)
-                await db.rollback()
+            canonical_id = row["canonical_id"]
+            if canonical_id in existing_slugs:
+                stats["skipped"] += 1
+                processed += 1
                 continue
-            if stats["titles"] % args.batch == 0:
+            before = dict(stats)
+            processed += 1
+            try:
+                # каждая строка — savepoint: одна битая запись не роняет импорт
+                # и не оставляет кэши жанров/стран со ссылками на откаченные id
+                async with db.begin_nested():
+                    await import_title(db, row, genres_cache, countries_cache,
+                                       stats, seen_exclusive)
+            except Exception as ex:  # noqa: BLE001
+                print(f"  ! {canonical_id}: {ex}", file=sys.stderr)
+                stats.update(before)
+                genres_cache.reset()
+                countries_cache.reset()
+                continue
+            existing_slugs.add(canonical_id)
+            if processed % args.batch == 0:
                 if args.dry_run:
                     await db.rollback()
                 else:
                     await db.commit()
                 batch_no += 1
-                done = stats["titles"]
-                rate = done / max((datetime.now() - started).total_seconds(), 1)
-                print(f"  {done} / {limit} ({rate:.0f} зап/сек, экстерьер: "
+                rate = processed / max((datetime.now() - started).total_seconds(), 1)
+                print(f"  {processed} / {limit} ({rate:.0f} зап/сек, экстерьер: "
                       f"{stats['ext_ids']} ext, {stats['pending_review']} на проверку)")
         if args.dry_run:
             await db.rollback()
@@ -341,7 +424,7 @@ async def main() -> None:
     if args.dry_run:
         print("  (dry-run: в базу ничего не записано)")
     else:
-        print("  Проверка: python -m uvicorn app.main:app → /api/v1/titles?limit=5")
+        print("  Проверка: python -m uvicorn app.main:app -> /api/v1/titles?limit=5")
 
 
 if __name__ == "__main__":

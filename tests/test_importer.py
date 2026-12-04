@@ -96,11 +96,15 @@ def test_import_legacy(tmp_path):
         "DATABASE_URL": f"sqlite+aiosqlite:///{target_db}",
         "SECRET_KEY": "import-test",
         "MODULES": "none",
+        # вывод дочернего процесса всегда UTF-8: иначе на Windows родитель
+        # декодирует его как cp1251 и падает с UnicodeDecodeError
+        "PYTHONIOENCODING": "utf-8",
     }
     result = subprocess.run(
         [sys.executable, "-m", "scripts.import_legacy",
          "--db", str(old_db), "--cache-db", str(old_cache), "--with-staff"],
-        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
+        cwd=ROOT, env=env, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120,
     )
     assert result.returncode == 0, result.stderr + result.stdout
 
