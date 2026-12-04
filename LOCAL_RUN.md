@@ -45,6 +45,30 @@ postgresql+asyncpg://kuvion:kuvion@127.0.0.1:5433/kuvion
 - Health: <http://127.0.0.1:8010/api/v1/health>
 - OpenAPI: <http://127.0.0.1:8010/openapi.json>
 
+## Публикация ссылки в api-url.json
+
+`launcher.pyw` после запуска Quick Tunnel сам обновляет `api-url.json`
+в репозитории сайта `Kuvion/kuvion.github.io` (ветка `main`) — фронт
+подхватывает новый адрес API.
+
+GitHub-токен **не хранится в `launcher.pyw`**: файл лежит в git, а репозиторий
+публичный, поэтому токен там оказался бы в открытом доступе. Лаунчер берёт его
+из двух мест (оба в `.gitignore`):
+
+1. поле «GitHub-токен» в окне лаунчера → `manager_settings.json`;
+2. `GITHUB_TOKEN` в `.env` — запасной вариант, если поле пустое.
+
+Сейчас токен аккаунта `Kuvion` прописан в оба места; права проверены:
+`push` и `admin` в `Kuvion/kuvion.github.io`. Токен — OAuth-токен GitHub
+Desktop: если перелогиниться в Desktop, он может смениться, и тогда его нужно
+обновить в `.env` / `manager_settings.json`.
+
+Проверить публикацию вручную:
+
+```bat
+.venv\Scripts\python scripts\publish_url.py https://ваш-адрес.trycloudflare.com
+```
+
 ## Остановка
 
 **`stop-kuvion.cmd`** — гасит uvicorn на 8010 и останавливает PostgreSQL
