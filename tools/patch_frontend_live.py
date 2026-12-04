@@ -143,6 +143,24 @@ SCHED_NEW = (
     ":["
 )
 
+# =====================================================================
+# v2.1 — живые плееры на странице тайтла + защита каталога.
+# Трансформации живут в tools/patch_v21.py (сгенерированы из
+# проверенных в браузере файлов, чтобы совпадать байт-в-байт).
+# Применяются и к УЖЕ пропатченным страницам (patch_page их
+# пропускает), и к свежесобранным — идемпотентно.
+# =====================================================================
+
+try:
+    from patch_v21 import repatch_v21 as _repatch_v21
+except ImportError:  # запуск из другого cwd
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "patch_v21", Path(__file__).resolve().parent / "patch_v21.py")
+    _mod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    _repatch_v21 = _mod.repatch_v21
+
 
 def autoexports(code: str, var_names: list) -> str:
     """Генерирует экспорт верхнеуровневых объявлений блока в window."""
@@ -373,6 +391,10 @@ def main() -> None:
         fail += 1
     for rel, (entries, spaces) in PAGES.items():
         if patch_page(rel, entries, spaces):
+            ok += 1
+        else:
+            fail += 1
+        if _repatch_v21(ROOT, rel):
             ok += 1
         else:
             fail += 1
