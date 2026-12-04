@@ -2,7 +2,9 @@
 # Kuvion Server Manager (GUI)
 #
 # Управляет:
-#   - бэкендом kuvion-api (uvicorn app.main:app)
+#   - портативным PostgreSQL (local\pgsql16): старт/стоп сам, без консоли;
+#   - окружением .venv: создаёт и ставит зависимости при необходимости;
+#   - бэкендом kuvion-api (uvicorn app.main:app — всегда из .venv);
 #   - cloudflared (Quick Tunnel или именованный туннель)
 #   - публикацией адреса в api-url.json репозитория фронта (GitHub Pages)
 #   - живыми логами, системным треем, автозапуском с Windows
@@ -40,13 +42,42 @@ try:
 except ImportError:
     winreg = None  # не Windows
 
-from PySide6.QtCore import Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QAction, QIcon, QPixmap, QPainter, QColor, QFont
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QMainWindow, QLabel, QPushButton, QLineEdit,
-    QVBoxLayout, QHBoxLayout, QFormLayout, QFrame, QTextEdit, QMessageBox,
-    QSystemTrayIcon, QMenu, QCheckBox, QComboBox, QGroupBox, QScrollArea
-)
+try:
+    from PySide6.QtCore import Qt, QTimer, Signal, QObject
+    from PySide6.QtGui import QAction, QIcon, QPixmap, QPainter, QColor, QFont
+    from PySide6.QtWidgets import (
+        QApplication, QWidget, QMainWindow, QLabel, QPushButton, QLineEdit,
+        QVBoxLayout, QHBoxLayout, QFormLayout, QFrame, QTextEdit, QMessageBox,
+        QSystemTrayIcon, QMenu, QCheckBox, QComboBox, QGroupBox, QScrollArea
+    )
+except ImportError:
+    # PySide6 нет в текущем Python. PySide6 входит в requirements.txt,
+    # поэтому пробуем перезапустить себя из .venv (его создаёт
+    # start-kuvion.cmd или сам лаунчер при подготовке окружения).
+    _base = Path(__file__).resolve().parent
+    _venv_pyw = _base / ".venv" / "Scripts" / "pythonw.exe"
+    _venv_py = _base / ".venv" / "Scripts" / "python.exe"
+    if "--from-venv" not in sys.argv and (
+            _venv_pyw.exists() or _venv_py.exists()):
+        _exe = str(_venv_pyw if _venv_pyw.exists() else _venv_py)
+        subprocess.Popen(
+            [_exe, str(Path(__file__).resolve()), "--from-venv"] + sys.argv[1:],
+            creationflags=0x08000000 if sys.platform.startswith("win") else 0,
+        )
+        raise SystemExit(0)
+
+    _msg = (
+        "Нет PySide6 — окно лаунчера не откроется.\n\n"
+        "Запусти один раз start-kuvion.cmd (он создаст .venv со всеми "
+        "зависимостями) или выполни:\n"
+        "    python -m pip install PySide6"
+    )
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, _msg, "Kuvion Server Manager", 0x10)
+    except Exception:
+        print(_msg)
+    raise SystemExit(1)
 
 try:
     from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -95,6 +126,15 @@ ICON_PATH = BASE_DIR / "favicon.ico"
 SVG_ICON_PATH = BASE_DIR / "favicon.svg"
 
 SETTINGS_PATH = BASE_DIR / "manager_settings.json"
+
+# --- Портативный PostgreSQL (local\pgsql16) и .venv — см. LOCAL_RUN.md ---
+PG_BIN_DIR = BASE_DIR / "local" / "pgsql16" / "pgsql" / "bin"
+PG_CTL = PG_BIN_DIR / "pg_ctl.exe"
+PG_DATA = BASE_DIR / "local" / "pgdata"
+PG_SERVER_LOG = PG_DATA / "server.log"
+
+VENV_PY = BASE_DIR / ".venv" / "Scripts" / "python.exe"
+REQUIREMENTS = BASE_DIR / "requirements.txt"
 
 
 # ============================================================
@@ -149,6 +189,172 @@ def check_db() -> tuple[str, str]:
             return (f"PostgreSQL {host}:{port}", "running")
     except OSError:
         return (f"PostgreSQL {host}:{port} недоступен", "error")
+
+
+# ============================================================
+# .VENV + ПОРТАТИВНЫЙ POSTGRESQL: подготовка к запуску сервера
+# ============================================================
+
+def tcp_open(host: str, port: int, timeout: float = 1.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def port_busy(host: str, port: int) -> bool:
+    """Занят ли порт, на котором uvicorn будет слушать."""
+    s = socket.socket()
+    try:
+        s.bind((host, port))
+        return False
+    except OSError:
+        return True
+    finally:
+        s.close()
+
+
+def server_python() -> Path:
+    """Интерпретатор для бэкенда: всегда .venv, если он есть.
+
+    GUI может быть запущен любым Python (например, системным, где нет
+    зависимостей проекта) — бэкенду это мешать не должно.
+    """
+    if VENV_PY.exists():
+        return VENV_PY
+    return Path(sys.executable)
+
+
+def venv_ready() -> bool:
+    """Быстрая проверка: .venv есть и зависимости проекта на месте."""
+    if not VENV_PY.exists():
+        return False
+    try:
+        r = subprocess.run(
+            [str(VENV_PY), "-c", "import pydantic_settings, uvicorn, fastapi"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=hidden_creationflags(),
+        )
+        return r.returncode == 0
+    except OSError:
+        return False
+
+
+def ensure_env_file(log) -> bool:
+    """Нет .env — создаём из .env.example (первый запуск в новой папке)."""
+    if ENV_PATH.exists():
+        return True
+    example = BASE_DIR / ".env.example"
+    if not example.exists():
+        log("ERROR", "Нет ни .env, ни .env.example — нечего создавать.")
+        return False
+    try:
+        shutil.copyfile(example, ENV_PATH)
+    except OSError as e:
+        log("ERROR", f"Не удалось создать .env: {e}")
+        return False
+    log("WARNING", ".env создан из .env.example. Проверь DATABASE_URL, "
+        "SECRET_KEY и PORT (например, PORT=8010), затем нажми «Перезапустить».")
+    return True
+
+
+def _pip_install(log) -> bool:
+    log("SETUP", "Ставлю зависимости в .venv (до 3 минут, один раз)...")
+    proc = subprocess.Popen(
+        [str(VENV_PY), "-m", "pip", "install", "-q", "-r", str(REQUIREMENTS)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True, encoding="utf-8", errors="replace",
+        cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
+    )
+    for line in proc.stdout or []:
+        line = line.strip()
+        if line:
+            log("SETUP", line[:200])
+    code = proc.wait()
+    if code != 0:
+        log("ERROR", f"pip install завершился с кодом {code}.")
+        return False
+    log("SETUP", "Зависимости установлены.")
+    return True
+
+
+def ensure_venv(log) -> bool:
+    """.venv есть и работает? Нет — создаём и ставим зависимости."""
+    if venv_ready():
+        return True
+    if not VENV_PY.exists():
+        log("SETUP", ".venv не найден — создаю (один раз)...")
+        r = subprocess.run(
+            [sys.executable, "-m", "venv", str(BASE_DIR / ".venv")],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
+        )
+        if not VENV_PY.exists():
+            tail = (r.stdout or "")[-400:].strip()
+            log("ERROR", f"Не удалось создать .venv. {tail}")
+            return False
+    return _pip_install(log)
+
+
+def ensure_database(log) -> bool:
+    """БД из DATABASE_URL доступна? Нет — поднимаем портативный PostgreSQL."""
+    target = db_target()
+    if target is None:
+        return True  # SQLite или не разобрать — сервер разберётся сам
+    host, port = target
+    if tcp_open(host, port):
+        return True
+    log("SETUP", f"БД {host}:{port} не отвечает — поднимаю портативный PostgreSQL...")
+    if not (PG_CTL.exists() and PG_DATA.exists()):
+        log("ERROR", "local\\pgsql16 не найден. Подними БД по LOCAL_RUN.md "
+            "или проверь DATABASE_URL в .env.")
+        return False
+    r = subprocess.run(
+        [str(PG_CTL), "-D", str(PG_DATA), "-l", str(PG_SERVER_LOG),
+         "-t", "30", "-w", "start"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace",
+        cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
+    )
+    tail = ((r.stdout or "") or "").strip()[-400:]
+    if tail:
+        log("SETUP", tail)
+    if not tcp_open(host, port):
+        log("ERROR", f"PostgreSQL не поднялся. Лог: {PG_SERVER_LOG}")
+        return False
+    log("SETUP", "PostgreSQL запущен (данные: local\\pgdata).")
+    return True
+
+
+def shutdown_database(log) -> None:
+    """Остановить портативный PostgreSQL (при выходе из лаунчера)."""
+    target = db_target()
+    if target is None:
+        return
+    host, port = target
+    if host not in ("127.0.0.1", "localhost"):
+        return  # не наш локальный кластер — не трогаем
+    if not (PG_CTL.exists() and PG_DATA.exists()):
+        return
+    if not tcp_open(host, port):
+        return
+    log("LAUNCHER", "Останавливаю PostgreSQL...")
+    try:
+        subprocess.run(
+            [str(PG_CTL), "-D", str(PG_DATA), "-m", "fast", "stop"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, creationflags=hidden_creationflags(),
+        )
+        if tcp_open(host, port):
+            log("WARNING", "Похоже, на этом порту работает не наш PostgreSQL "
+                "— оставил его работать.")
+        else:
+            log("LAUNCHER", "PostgreSQL остановлен. Данные в local\\pgdata целы.")
+    except Exception as e:
+        log("WARNING", f"Не удалось остановить PostgreSQL: {e}")
 
 
 # ============================================================
@@ -268,7 +474,6 @@ def hidden_creationflags():
         return 0
     return 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 
-
 # ============================================================
 # АВТОЗАПУСК WINDOWS
 # ============================================================
@@ -312,7 +517,7 @@ def get_windows_autostart_command():
 
 
 def enable_windows_autostart(enabled: bool) -> bool:
-    """Автозапуск без администратора через HKCU\\Run.
+    """Автозапуск без администратора через HKCU\Run.
 
     Возвращает True при успехе. При ошибке её текст кладётся
     в AUTOSTART_ERROR, чтобы показать пользователю настоящую причину.
@@ -355,7 +560,6 @@ def enable_windows_autostart(enabled: bool) -> bool:
 
 def is_windows_autostart_enabled() -> bool:
     return get_windows_autostart_command() is not None
-
 
 # ============================================================
 # ИКОНКИ
@@ -459,6 +663,7 @@ class ProcessManager:
 
         self.log_history = deque(maxlen=MAX_LOG_LINES)
         self.log_lock = threading.Lock()
+        self._bootstrapping = False
 
     # --------------------------------------------------------
     # ЛОГИ
@@ -558,21 +763,36 @@ class ProcessManager:
             )
             return
 
-        if not ENV_PATH.exists():
-            self.log("ERROR", "Не найден .env — скопируйте .env.example в .env")
+        if not ensure_env_file(self.log):
             self.signals.error.emit(
-                "Не найден файл .env.\n\n"
-                "Скопируйте .env.example в .env и настройте "
-                "DATABASE_URL и SECRET_KEY.\n\n"
+                "Не найден .env и не удалось создать его из .env.example.\n\n"
                 f"Ожидаемый путь:\n{ENV_PATH}"
             )
             return
 
-        self.server_manual_stop = False
+        # Подготовка (.venv и/или БД) — в фоне, чтобы окно не подвисало
+        if self._bootstrapping:
+            self.log("LAUNCHER", "Подготовка (.venv / база) ещё идёт — подожди.")
+            return
+        if not venv_ready() or check_db()[1] == "error":
+            self._bootstrapping = True
+            self.log("LAUNCHER", "Готовлю окружение: .venv и база данных...")
+            threading.Thread(
+                target=self._bootstrap_and_start, daemon=True
+            ).start()
+            return
 
-        db_text, db_state = check_db()
-        if db_state == "error":
-            self.log("WARNING", f"База данных недоступна: {db_text}")
+        if port_busy(SERVER_HOST, SERVER_PORT):
+            msg = (
+                f"Порт {SERVER_PORT} занят.\n\n"
+                "Поменяй PORT в .env (например, PORT=8010) "
+                "и нажми «Перезапустить»."
+            )
+            self.log("ERROR", f"Порт {SERVER_PORT} занят — сервер не запущен.")
+            self.signals.error.emit(msg)
+            return
+
+        self.server_manual_stop = False
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -591,7 +811,7 @@ class ProcessManager:
 
         try:
             self.server_process = subprocess.Popen(
-                [sys.executable, "-u", "-m", "uvicorn", "app.main:app",
+                [str(server_python()), "-u", "-m", "uvicorn", "app.main:app",
                  "--host", SERVER_HOST, "--port", str(SERVER_PORT)],
                 **kwargs,
             )
@@ -671,6 +891,45 @@ class ProcessManager:
         self.stop_server()
         time.sleep(1)
         self.start_server()
+
+    # --------------------------------------------------------
+    # ПОДГОТОВКА ОКРУЖЕНИЯ (.venv + БД)
+    # --------------------------------------------------------
+
+    def _bootstrap_and_start(self):
+        """Фоновая подготовка .venv и базы, затем запуск сервера."""
+        self._bootstrapping = True
+        ok = False
+        try:
+            try:
+                venv_ok = ensure_venv(self.log)
+            except Exception as e:
+                venv_ok = False
+                self.log("ERROR", f"Подготовка .venv: {e}")
+            try:
+                db_ok = ensure_database(self.log)
+            except Exception as e:
+                db_ok = False
+                self.log("ERROR", f"Подготовка базы данных: {e}")
+            ok = venv_ok and db_ok
+            if not venv_ok:
+                self.log("ERROR", "Без .venv сервер не запустить (нет зависимостей).")
+            if not db_ok:
+                self.log("ERROR", "Без базы данных сервер не запускаем — "
+                         "иначе он падал бы по кругу.")
+        finally:
+            self._bootstrapping = False
+        if ok:
+            self.start_server()
+        else:
+            self.signals.error.emit(
+                "Не удалось подготовить окружение.\n\n"
+                "Подробности — в логах (кнопка «Открыть логи»)."
+            )
+
+    def stop_database(self):
+        """Остановить локальный PostgreSQL (выход из лаунчера)."""
+        shutdown_database(self.log)
 
     # --------------------------------------------------------
     # CLOUDFLARE
@@ -1685,6 +1944,7 @@ class MainWindow(QMainWindow):
     def real_close(self):
         self.allow_real_close = True
         self.manager.stop_all()
+        self.manager.stop_database()
         QApplication.quit()
 
 
