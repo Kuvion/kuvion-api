@@ -97,10 +97,17 @@ class Settings(BaseSettings):
     tmdb_base: str = "https://api.themoviedb.org/3"
     tmdb_language: str = "ru-RU"      # язык карточек TMDB
     tmdb_proxy: str = ""             # например http://127.0.0.1:7890, если TMDB недоступен напрямую
-    player_priority: str = "alloha,kodik,kinobox,anilibria,veoveo,collaps,videoseed,turbo,gencit"
+    player_priority: str = "alloha,kodik,anilibria,veoveo,collaps,videoseed,turbo,gencit"
     shikimori_app_name: str = "Kuvion"
     shikimori_base: str = "https://shikimori.io/api"   # .io и .one — одно и то же API
     anilibria_base: str = "https://aniliberty.top/api/v1"  # v3 (api.anilibria.tv) отключена (410)
+
+    # --- Kinobox: агрегатор встроенных плееров (не плеер!) ---
+    # GET {kinobox_base}/api/players?kinopoisk=<id> отдаёт список плееров
+    # (Alloha, Veoveo, Turbo, Collaps, ...) — каждый встраивается своим iframe.
+    kinobox_enabled: bool = True
+    kinobox_base: str = "https://fbphdplay.top"
+    kinobox_cache_ttl: int = 1800    # кэш списка плееров, сек
 
     # --- Модули (ядро + расширения) ---
     modules: str = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
