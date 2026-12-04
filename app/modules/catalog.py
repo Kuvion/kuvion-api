@@ -46,7 +46,7 @@ def title_card(t: Title) -> dict:
         "kind": t.kind,
         "genres": [g.name_ru for g in t.genres],
         "country": [c.name_ru for c in t.countries],
-        "rating": _rating(t),
+        "rating": _rating(t) or 0,
         "poster": t.poster_url,
         "wide": wide[0] if wide else None,
         "isNew": t.is_new,
@@ -123,10 +123,12 @@ async def list_titles(
         if kinds:
             conds.append(Title.kind.in_(kinds))
     if genre:
-        names = [g.strip().lower() for g in genre.split(",") if g.strip()]
-        conds.append(Title.id.in_(select(TitleGenre.title_id).where(
-            func.lower(Genre.name_ru).in_(names) | func.lower(Genre.slug).in_(names)
-        ).join(Genre, Genre.id == TitleGenre.genre_id)))
+        # несколько жанров — все должны быть у тайтла (AND), как в панели
+        # фильтров каталога фронта; имя или слаг — без разницы
+        for name in [g.strip().lower() for g in genre.split(",") if g.strip()]:
+            conds.append(Title.id.in_(select(TitleGenre.title_id).where(
+                or_(func.lower(Genre.name_ru) == name, func.lower(Genre.slug) == name)
+            ).join(Genre, Genre.id == TitleGenre.genre_id)))
     if exclude_genre:
         names = [g.strip().lower() for g in exclude_genre.split(",") if g.strip()]
         conds.append(~Title.id.in_(select(TitleGenre.title_id).where(
