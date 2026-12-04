@@ -1,7 +1,56 @@
-"""Kuvion API — конфигурация из переменных окружения / .env."""
+"""Kuvion API — конфигурация: .env + keys.json (один файл со всеми ключами).
+
+Приоритет (что важнее): keys.json → переменные окружения / .env → дефолты.
+
+keys.json лежит в корне репозитория (в git не попадает, см. .gitignore).
+Формат — см. keys.example.json:
+    {
+      "kinopoisk": ["ключ1", "ключ2"],
+      "kodik": "",
+      "github": "github_pat_...",
+      "google_client_id": "",
+      "google_client_secret": ""
+    }
+"""
+import json
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT = Path(__file__).resolve().parent.parent.parent  # корень kuvion-api
+KEYS_FILE = ROOT / "keys.json"
+
+# ключ в keys.json → поле настроек (пустые значения игнорируются)
+KEYS_MAP = {
+    "kinopoisk": "kinopoisk_token",
+    "kinopoisk_token": "kinopoisk_token",
+    "kodik": "kodik_token",
+    "kodik_token": "kodik_token",
+    "github": "github_token",
+    "github_token": "github_token",
+    "google_client_id": "google_client_id",
+    "google_client_secret": "google_client_secret",
+}
+
+
+def _apply_keys_json(values: dict) -> None:
+    """Дописывает в values ключи из keys.json (если файл есть и читается)."""
+    try:
+        data = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    for key, val in data.items():
+        field = KEYS_MAP.get(str(key).strip().lower())
+        if field is None or val in (None, "", []):
+            continue
+        if isinstance(val, list):  # kinopoisk: ["k1", "k2"] → "k1,k2"
+            val = ",".join(str(v).strip() for v in val if str(v).strip())
+            if not val:
+                continue
+        values[field] = str(val).strip()
 
 
 class Settings(BaseSettings):
@@ -48,6 +97,12 @@ class Settings(BaseSettings):
 
     # --- Модули (ядро + расширения) ---
     modules: str = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
+
+    def __init__(self, **values):
+        # keys.json перекрывает переменные окружения/.env — один файл
+        # со всеми ключами, как на старой версии сайта
+        _apply_keys_json(values)
+        super().__init__(**values)
 
     @property
     def cors_list(self) -> list[str]:

@@ -12,6 +12,9 @@ venv/
 .env.*
 !.env.example
 
+# Один файл со всеми ключами (см. keys.example.json) — не в git
+keys.json
+
 # Базы данных
 *.db
 *.db-journal

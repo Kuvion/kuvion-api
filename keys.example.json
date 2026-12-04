@@ -1,0 +1,12 @@
+{
+  "_readme": "Скопируйте этот файл в keys.json (рядом с requirements.txt) и впишите свои ключи. keys.json не попадает в git. Значения здесь перезаписывают .env. Поля можно удалять — используются только заполненные.",
+  "_kinopoisk": "Kinopoisk Unofficial API: один ключ строкой или список ключей — пул ротирует их при исчерпании дневного лимита (402/429)",
+  "kinopoisk": [],
+  "_kodik": "Kodik: не обязателен — при пустом значении публичный токен добывается автоматически",
+  "kodik": "",
+  "_github": "GitHub fine-grained PAT с правом записи в Kuvion/kuvion.github.io — лаунчер публикует адрес API в api-url.json",
+  "github": "",
+  "_google": "Google OAuth (необязательно): Client ID и Client Secret из Google Cloud Console",
+  "google_client_id": "",
+  "google_client_secret": ""
+}
