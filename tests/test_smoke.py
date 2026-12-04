@@ -12,7 +12,7 @@ os.environ["SECRET_KEY"] = "test-secret"
 
 import httpx  # noqa: E402
 
-from app.core.db import Base, get_engine, get_sessionmaker  # noqa: E402
+from app.core.db import Base, dispose, get_engine, get_sessionmaker  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.catalog import ExternalId, Franchise, Genre, Title, TitleGenre, Season, Episode  # noqa: E402
 from app.models.players import PlayerSource, TitlePlayer, Translation  # noqa: E402
@@ -246,6 +246,7 @@ async def run() -> None:
 
 if __name__ == "__main__":
     asyncio.run(run())
+    asyncio.run(dispose())
     if os.path.exists("test-smoke.db"):
         os.remove("test-smoke.db")
 
@@ -253,5 +254,8 @@ if __name__ == "__main__":
 def test_smoke():
     """pytest-обёртка: полный прогон сценариев API на SQLite."""
     asyncio.run(run())
+    # engine держит файл SQLite открытым — на Windows без dispose
+    # os.remove падает с WinError 32
+    asyncio.run(dispose())
     if os.path.exists("test-smoke.db"):
         os.remove("test-smoke.db")

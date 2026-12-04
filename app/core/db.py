@@ -49,3 +49,16 @@ async def create_all() -> None:
 
     async with get_engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+
+async def dispose() -> None:
+    """Закрыть engine и сбросить кэш соединений.
+
+    На Windows open handle не даёт удалить файл SQLite (WinError 32),
+    поэтому тесты вызывают это перед удалением временной базы.
+    """
+    global _engine, _sessionmaker
+    if _engine is not None:
+        await _engine.dispose()
+    _engine = None
+    _sessionmaker = None

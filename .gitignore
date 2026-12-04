@@ -24,6 +24,12 @@ Thumbs.db
 api-url.local.json
 .pgtest/
 
+# Локальные данные (портативный PostgreSQL, установщики) — не в git
+local/
+
+# Отчёт импорта пользователей: содержит ключи и историю библиотек
+legacy_state_report.json
+
 # IDE
 .idea/
 .vscode/

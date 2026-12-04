@@ -49,6 +49,22 @@ STATUS_MAP = {
     "dropped": "dropped", "брошено": "dropped",
 }
 
+# Старая библиотека хранится секциями, а не плоским {key: {status}}:
+# {"favorites": {key: {...}}, "watching": {...}, ...}
+# favorite/rating сами по себе статуса не задают — угадываем (guess=True):
+# избранное без статуса → planned, оценка без статуса → watched.
+SECTION_STATUS = {
+    "watching": ("watching", False),
+    "planned": ("planned", False),
+    "watched": ("watched", False),
+    "dropped": ("dropped", False),
+    "onhold": ("onhold", False),
+    "favorites": ("planned", True),
+    "ratings": ("watched", True),
+}
+SECTION_ORDER = ("favorites", "watching", "planned", "watched", "dropped",
+                 "onhold", "ratings")
+
 TRANSLIT = str.maketrans(
     "абвгдеёзийклмнопрстуфхцыэАБВГДЕЁЗИЙКЛМНОПРСТУФХЦЫЭ",
     "abvgdeezijklmnoprstufhcieABVGDEEZIJKLMNOPRSTUFHCIE",
@@ -74,7 +90,7 @@ async def resolve_title_by_slug(db, key: str) -> Title | None:
 
 async def import_user_state(db, user: User, state_row, report: dict) -> None:
     """Библиотека/прогресс старого формата → list_status + watch_progress."""
-    mapped, unmapped = 0, []
+    mapped, unmapped, guessed = 0, [], 0
 
     library = {}
     try:
@@ -85,34 +101,76 @@ async def import_user_state(db, user: User, state_row, report: dict) -> None:
         library = {str(item.get("key", i)): item for i, item in enumerate(library)
                    if isinstance(item, dict)}
 
-    for key, value in library.items():
-        if not isinstance(value, dict):
-            unmapped.append({"key": key, "reason": "значение не объект"})
-            continue
-        raw_status = str(value.get("status", "")).strip().lower()
-        status = STATUS_MAP.get(raw_status)
-        if not status:
-            unmapped.append({"key": key, "reason": f"неизвестный статус {raw_status!r}",
-                             "value": value})
-            continue
+    # приводим оба формата (секции и плоский) к entries: key -> статус/оценка
+    entries: dict[str, dict] = {}
+    has_sections = isinstance(library, dict) and bool(
+        set(SECTION_ORDER) & set(library)
+    )
+    if has_sections:
+        for section in SECTION_ORDER:
+            items = library.get(section)
+            if not isinstance(items, dict):
+                continue
+            status, is_guess = SECTION_STATUS[section]
+            for key, value in items.items():
+                if not isinstance(value, dict):
+                    unmapped.append({"key": key, "reason": "значение не объект"})
+                    continue
+                entry = entries.setdefault(key, {})
+                if section == "favorites":
+                    entry["favorite"] = True
+                if section == "ratings":
+                    rating = value.get("rating")
+                    if isinstance(rating, (int, float)) and 1 <= rating <= 10:
+                        entry["score"] = int(rating)
+                # явный статус сильнее угаданного, поздняя секция — сильнее ранней
+                if status and (
+                    "status" not in entry or entry.get("guess") or not is_guess
+                ):
+                    entry["status"] = status
+                    entry["guess"] = is_guess
+    else:
+        for key, value in library.items():
+            if not isinstance(value, dict):
+                unmapped.append({"key": key, "reason": "значение не объект"})
+                continue
+            raw_status = str(value.get("status", "")).strip().lower()
+            status = STATUS_MAP.get(raw_status)
+            if not status:
+                unmapped.append({"key": key, "reason": f"неизвестный статус {raw_status!r}",
+                                 "value": value})
+                continue
+            entry = entries.setdefault(key, {})
+            entry["status"] = status
+            entry["guess"] = False
+            score = value.get("score") or value.get("rating")
+            if isinstance(score, (int, float)) and 1 <= score <= 10:
+                entry["score"] = int(score)
+            eps = value.get("episodes") or value.get("episodes_watched")
+            if isinstance(eps, int):
+                entry["episodes_watched"] = eps
+            fav = value.get("fav") or value.get("favorite")
+            if isinstance(fav, bool):
+                entry["favorite"] = fav
+
+    for key, entry in entries.items():
         title = await resolve_title_by_slug(db, key)
         if title is None:
             unmapped.append({"key": key, "reason": "тайтл не найден (нет в каталоге)"})
             continue
-        score = value.get("score") or value.get("rating")
         row = await db.get(ListStatus, {"user_id": user.id, "title_id": title.id})
         if row is None:
-            row = ListStatus(user_id=user.id, title_id=title.id, status=status)
+            row = ListStatus(user_id=user.id, title_id=title.id, status=entry["status"])
             db.add(row)
-        row.status = status
-        if isinstance(score, (int, float)) and 1 <= score <= 10:
-            row.score = int(score)
-        eps = value.get("episodes") or value.get("episodes_watched")
-        if isinstance(eps, int):
-            row.episodes_watched = eps
-        fav = value.get("fav") or value.get("favorite")
-        if isinstance(fav, bool):
-            row.favorite = fav
+        row.status = entry["status"]
+        if entry.get("score"):
+            row.score = entry["score"]
+        if entry.get("episodes_watched"):
+            row.episodes_watched = entry["episodes_watched"]
+        if "favorite" in entry:
+            row.favorite = bool(entry["favorite"])
+        if entry.get("guess"):
+            guessed += 1
         mapped += 1
 
     progress = {}
@@ -133,13 +191,23 @@ async def import_user_state(db, user: User, state_row, report: dict) -> None:
                 row = WatchProgress(user_id=user.id, title_id=title.id)
                 db.add(row)
             row.source_id = value.get("src") or value.get("source")
-            row.season = value.get("season") if isinstance(value.get("season"), int) else None
-            row.episode = value.get("ep") or value.get("episode")
-            pct = value.get("pct") or value.get("position") or 0
-            try:
-                row.position_pct = max(0.0, min(1.0, float(pct)))
-            except (TypeError, ValueError):
-                row.position_pct = 0.0
+            season = value.get("season")
+            row.season = season if isinstance(season, int) else None
+            episode = value.get("ep") if value.get("ep") is not None else value.get("episode")
+            row.episode = episode if isinstance(episode, int) else None
+            # старый прогресс: time/duration в секундах
+            position = value.get("time")
+            duration = value.get("duration")
+            if isinstance(position, (int, float)) and isinstance(duration, (int, float)) \
+                    and duration > 0:
+                row.position_pct = max(0.0, min(1.0, position / duration))
+            else:
+                pct = value.get("pct") or value.get("position") or 0
+                try:
+                    row.position_pct = max(0.0, min(1.0, float(pct)))
+                except (TypeError, ValueError):
+                    row.position_pct = 0.0
+            row.voice = value.get("translation") or value.get("voice") or None
             progress_mapped += 1
 
     settings = await db.get(UserSettings, user.id)
@@ -161,6 +229,7 @@ async def import_user_state(db, user: User, state_row, report: dict) -> None:
     report[user.handle] = {
         "mapped_statuses": mapped,
         "mapped_progress": progress_mapped,
+        "guessed_statuses": guessed,
         "unmapped": unmapped[:100],
         "history_entries": len(history) if isinstance(history, list) else 0,
         "history": history[:200] if isinstance(history, list) else [],  # для будущей доработки
@@ -207,7 +276,6 @@ async def main() -> None:
                 legacy_hash=row["password_hash"] or None,
                 legacy_salt=row["salt"] or None,
                 is_banned=bool(row["is_banned"]),
-                ban_reason=row["ban_reason"] or None,
                 created_at=created,
             )
             db.add(user)
