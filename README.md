@@ -15,13 +15,37 @@ Kodik / Anilibria), плееры, аккаунты, «Мой список», к�
 
 ### 1. PostgreSQL
 
+Docker не обязателен: нужен любой PostgreSQL 16 на `localhost:5432`.
+Два взаимозаменяемых варианта — строка подключения одна и та же.
+
+**Вариант A — без Docker (основной).** Установите PostgreSQL 16 обычным
+установщиком с postgresql.org (страница Download → Windows x86-64, пароль
+суперпользователя придумайте при установке, порт 5432 по умолчанию). Затем
+создайте пользователя и базу:
+
 ```bat
-docker compose up -d
+"C:\Program Files\PostgreSQL\16\bin\psql" -U postgres -c "CREATE USER kuvion WITH PASSWORD 'kuvion';"
+"C:\Program Files\PostgreSQL\16\bin\psql" -U postgres -c "CREATE DATABASE kuvion OWNER kuvion;"
 ```
 
-Поднимет PostgreSQL 16 на `localhost:5432` (база `kuvion`, пользователь
-`kuvion` / пароль `kuvion`). Или используйте свой PostgreSQL — пропишите
-строку подключения в `.env`.
+**Вариант B — Docker (по желанию).** `docker compose up -d` поднимет тот же
+PostgreSQL 16 на `localhost:5432` (база `kuvion`, пользователь `kuvion` /
+пароль `kuvion`). Наличие docker-compose.yml в репозитории не требует
+устанавливать Docker — это просто опция.
+
+**Переезд с Docker на обычный PostgreSQL** (если данные уже в docker-томе,
+а Docker вы хотите удалить) — выгрузите их ДО удаления Docker, иначе данные
+из тома будет уже не достать:
+
+```bat
+docker exec kuvion-postgres pg_dump -U kuvion -d kuvion -Fc -f dump.pgdump
+docker cp kuvion-postgres:/dump.pgdump dump.pgdump
+:: создать пользователя и базу (Вариант A выше), затем:
+"C:\Program Files\PostgreSQL\16\bin\pg_restore" -U postgres -d kuvion --clean --if-exists --no-owner dump.pgdump
+```
+
+Альтернатива — не переносить дамп, а заново прогнать импорт старой базы
+(раздел ниже) в чистый PostgreSQL.
 
 ### 2. Зависимости и конфиг
 
