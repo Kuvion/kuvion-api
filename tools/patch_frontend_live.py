@@ -65,15 +65,15 @@ API_URL_JSON = '{\n  "apiUrl": "http://127.0.0.1:8000",\n  "version": 1\n}\n'
 
 # страница → (записи входа в порядке появления, пространства для start())
 PAGES = {
-    "index.html": (["KUV", "home"]], ["home"]),
-    "catalog/index.html": (["KUV", "catalog"]], ["catalog"]),
-    "title/index.html": (["KVCL", "colls"], ["KUV", "title"]], ["colls", "title"]),
-    "manga/index.html": (["KUV", "manga"]], ["manga"]),
-    "mylist/index.html": (["KUV", "mylist"]], ["mylist"]),
-    "collections/index.html": (["KVCL", "colls"], ["KUV", "collections"]], ["colls", "collections"]),
-    "collections/new/index.html": (["KUV", "collnew"]], ["collnew"]),
-    "schedule/index.html": (["KUV", "schedule"]], ["schedule"]),
-    "person/index.html": (["KUV", "person"]], ["person"]),
+    "index.html": ([("KUV", "home")], ["home"]),
+    "catalog/index.html": ([("KUV", "catalog")], ["catalog"]),
+    "title/index.html": ([("KVCL", "colls"), ("KUV", "title")], ["colls", "title"]),
+    "manga/index.html": ([("KUV", "manga")], ["manga"]),
+    "mylist/index.html": ([("KUV", "mylist")], ["mylist"]),
+    "collections/index.html": ([("KVCL", "colls"), ("KUV", "collections")], ["colls", "collections"]),
+    "collections/new/index.html": ([("KUV", "collnew")], ["collnew"]),
+    "schedule/index.html": ([("KUV", "schedule")], ["schedule"]),
+    "person/index.html": ([("KUV", "person")], ["person"]),
 }
 
 DATA_INCLUDE = '<script src="/assets/kuvion-data.js"></script>'
