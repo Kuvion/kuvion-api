@@ -213,7 +213,7 @@ class Role(Base):
     is_character: Mapped[bool] = mapped_column(Boolean, default=False)  # персонаж (с сейю) или актёр
 
     title: Mapped[Title] = relationship(back_populates="roles")
-    person: Mapped[Person | None] = relationship(back_populates="person")
+    person: Mapped[Person | None] = relationship(back_populates="roles")
 
 
 class SimilarTitle(Base):
