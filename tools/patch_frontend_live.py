@@ -181,23 +181,28 @@ def autoexports(code: str, var_names: list) -> str:
 
 
 def patch_data_layer() -> bool:
-    """Пересобирает kuvion-data.js (ядро v2 + демо-база) и api-url.json."""
+    """Канонический слой данных v3.1 (только бэкенд).
+
+    tools/kuvion-data-core.js — ПОЛНЫЙ canonical-файл assets/kuvion-data.js
+    (ядро API + пустые скелеты, без демо-базы). Каким бы ни было текущее
+    состояние репозитория фронта (старая демо-база v1, сборка v2 с
+    фолбэком или уже v3) — файл приводится к канону одним сравнением.
+    Демо-данных на сайте нет (решение владельца): при недоступном
+    бэкенде страницы рисуют пустые состояния.
+    """
     core = CORE_FILE.read_text(encoding="utf-8")
     data = ROOT / "assets" / "kuvion-data.js"
     if not data.exists():
         print("!! assets/kuvion-data.js не найден")
         return False
     kd = data.read_text(encoding="utf-8")
-    idx = kd.find(DATA_MARKER)
-    if idx < 0:
-        print("!! в kuvion-data.js нет демо-базы (маркер home) — файл уже собран иначе?")
-        return False
-    new_kd = core.rstrip() + "\n\n\n" + kd[idx:]
-    if new_kd != kd:
-        data.write_text(new_kd, encoding="utf-8")
-        print(f"OK assets/kuvion-data.js: ядро v2 ({len(new_kd)} байт)")
+    if kd == core:
+        print("OK assets/kuvion-data.js: уже канон v3.1")
     else:
-        print("OK assets/kuvion-data.js: уже собран")
+        data.write_text(core, encoding="utf-8")
+        had_demo = DATA_MARKER in kd
+        print(f"OK assets/kuvion-data.js: канон v3.1 ({len(core)} байт)"
+              + (" — демо-база удалена" if had_demo else ""))
     api_url = ROOT / "api-url.json"
     if not api_url.exists():
         api_url.write_text(API_URL_JSON, encoding="utf-8")

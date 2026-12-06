@@ -1,11 +1,10 @@
-/* Kuvion — слой данных v2: демо-база + боевой API KuvionData.
-   ЕДИНЫЙ ИСТОЧНИК ДЕМО-ДАННЫХ: scripts/kuvion-data/db.js (сборка —
-   assemble_db.py -> emit.js -> patch.py -> build_prod.py).
-   Боевой бэкенд: репозиторий kuvion-api, контракт пространств —
-   docs/API.md (эндпоинты /api/v1/spaces/*). Править демо-данные здесь
-   нельзя — только через scripts/kuvion-data/.
+/* Kuvion — слой данных v3.1: ТОЛЬКО боевой API KuvionData.
+   Демо-данных на сайте больше нет (решение владельца): все данные
+   приходят с бэкенда kuvion-api — пространства /api/v1/spaces/*,
+   каталог /api/v1/titles, поиск /api/v1/search, комментарии
+   /api/v1/comments/*, уведомления /api/v1/users/me/notifications.
 
-   РЕЖИМЫ (v2, «живой» запуск):
+   РЕЖИМЫ (v3):
    • LIVE — бэкенд доступен. Адрес API ищется по цепочке:
        1) localStorage «kuvion_api_url» (ручное переопределение,
           например KuvionData.setApiUrl('https://xxx.trycloudflare.com'));
@@ -14,10 +13,10 @@
        3) по умолчанию http://127.0.0.1:8000 (локальный запуск).
      Страницы подключаются через part()/start() (см. блок BOOT ниже) —
      код после точки входа данных переносится внутрь KuvionData.part().
-   • DEMO — бэкенд недоступен или вернул ошибку (в т.ч. 401 для
-     личных страниц без входа): пространство берётся из демо-базы db.js,
-     сайт продолжает работать как раньше. Переключение бесшовное:
-     KuvionData.mode === 'live' | 'demo'.
+   • EMPTY — бэкенд недоступен или вернул ошибку (в т.ч. 401 для
+     личных страниц без входа): страница получает ПУСТОЙ скелет
+     пространства той же формы и рисует пустое состояние. Фейкового
+     контента больше нет: KuvionData.mode === 'live' | 'demo'.
 
    АВТОРИЗАЦИЯ: если в localStorage «kuvion_auth» лежит {access:...},
    токен автоматически прикладывается ко всем запросам (заголовок
@@ -102,6 +101,7 @@ function callApi(path,opts){
             var msg=(j&&j.error&&j.error.message)||(j&&j.detail)||('HTTP '+r.status);
             throw new Error(msg);
           }
+          live=true;   /* любой живой ответ означает LIVE-режим */
           return j;
         });
       });
@@ -112,7 +112,7 @@ function loadSpace(space,params){
     live=true;
     return data;
   },function(e){
-    console.warn('[kuvion-data] «'+space+'»: бэкенд недоступен ('+e.message+') — рисуем из демо-базы');
+    console.warn('[kuvion-data] «'+space+'»: бэкенд недоступен ('+e.message+') — данных нет');
     return page(space);
   });
 }
@@ -139,6 +139,30 @@ var api={
   settings:function(){return loadSpace('settings')},
   plus:function(){return loadSpace('plus')},
   colls:function(){return loadSpace('colls')},
+  /* каталог: серверные фильтры + пагинация (список тайтлов, жанры, страны) */
+  titles:function(params){
+    var qs=params?new URLSearchParams(params).toString():'';
+    return callApi('/api/v1/titles'+(qs?'?'+qs:''));
+  },
+  genres:function(){return callApi('/api/v1/genres')},
+  countries:function(){return callApi('/api/v1/countries')},
+  randomTitle:function(kind){return callApi('/api/v1/titles/random'+(kind?'?kind='+encodeURIComponent(kind):''))},
+  /* комментарии тайтла (живые, с авторизацией для записи) */
+  comments:function(kind,id,params){
+    var qs=params?new URLSearchParams(params).toString():'';
+    return callApi('/api/v1/comments/'+encodeURIComponent(kind)+'/'+encodeURIComponent(id)+(qs?'?'+qs:''));
+  },
+  commentPost:function(kind,id,data){return callApi('/api/v1/comments/'+encodeURIComponent(kind)+'/'+encodeURIComponent(id),{method:'POST',body:data||{}})},
+  commentLike:function(cid){return callApi('/api/v1/comments/'+encodeURIComponent(cid)+'/like',{method:'POST',body:{}})},
+  commentDelete:function(cid){return callApi('/api/v1/comments/'+encodeURIComponent(cid),{method:'DELETE'})},
+  /* уведомления авторизованного пользователя */
+  notifsList:function(page){return callApi('/api/v1/users/me/notifications'+(page?'?page='+page:''))},
+  notifsRead:function(){return callApi('/api/v1/users/me/notifications/read',{method:'POST',body:[]})},
+  /* подборки: список/создание/добавление-удаление тайтла */
+  collsList:function(mine){return callApi('/api/v1/collections'+(mine?'?mine=1':''))},
+  collCreate:function(data){return callApi('/api/v1/collections',{method:'POST',body:data||{}})},
+  collAddItem:function(collId,titleId){return callApi('/api/v1/collections/'+encodeURIComponent(collId)+'/items/'+encodeURIComponent(titleId),{method:'POST',body:{}})},
+  collRemoveItem:function(collId,titleId){return callApi('/api/v1/collections/'+encodeURIComponent(collId)+'/items/'+encodeURIComponent(titleId),{method:'DELETE'})},
   /* плееры тайтла и ссылка на поток — вне пространств (callApi):
      доступны без входа, прогресс просмотра — отдельно */
   players:function(id){return callApi('/api/v1/titles/'+encodeURIComponent(id)+'/players')},
@@ -183,7 +207,7 @@ function page(key){
    start() параллельно грузит пространства (api.*); как только всё
    готово — запускает части по порядку, передавая в каждую её данные.
    Пока грузится — страница стоит на «скелетоне» разметки; при недоступном
-   бэкенде данные мгновенно берутся из демо-базы. */
+   бэкенде страница получает пустой скелет и рисует пустое состояние. */
 var parts=[];
 
 function part(spaces,fn){
@@ -227,8 +251,116 @@ return {
   start:start,
   loadAssets:loadAssets,
   setApiUrl:setApiUrl,
+  /* baseUrl() — Promise с адресом API (цепочка та же: localStorage →
+     api-url.json → 127.0.0.1:8000). Им пользуются kuvion-search.js
+     и другие общие скрипты, которым нужен прямой доступ к API. */
+  baseUrl:findBase,
+  /* request(path, opts) — общий HTTP-вызов к API с тем же адресом и
+     токеном авторизации: GET /api/v1/search, POST и т.д. Ошибки
+     бэкенда прилетают как Error с понятным message. */
+  request:callApi,
   get mode(){return live?'live':'demo'},
-  version:'2.1 · live + демо-фолбэк (плееры из бэкенда)',
+  version:'3.1 · только бэкенд (демо-данных больше нет)',
   _db:{}
+};
+})();
+
+
+/* ======================================================================
+   ПУСТАЯ БАЗА (демо-данных больше нет)
+   Все данные сайт берёт из бэкенда (пространства /api/v1/spaces/*).
+   Ниже — ПУСТЫЕ скелеты пространств той же формы, что и живые ответы:
+   если бэкенд недоступен, страницы рисуют пустые состояния, а не
+   фейковый контент. Форма (ключи) должна совпадать с бэкендом —
+   см. app/modules/spaces.py репозитория kuvion-api.
+   ====================================================================== */
+KuvionData._db=(function(){
+"use strict";
+var STATUS={watching:"Смотрю",planned:"Буду смотреть",watched:"Просмотрено",onhold:"Отложено",dropped:"Брошено"};
+var MANGA_STATUS={watching:"Читаю",planned:"Буду читать",watched:"Прочитано",onhold:"Отложено",dropped:"Бросил"};
+var MANGA_STATUS_FULL={watching:"Читаю",planned:"Буду читать",watched:"Прочитано",onhold:"Отложено",dropped:"Бросил читать"};
+var DAY={1:"Пн",2:"Вт",3:"Ср",4:"Чт",5:"Пт",6:"Сб",7:"Вс"};
+return {
+  /* главная: пустые ряды */
+  home:{
+    status:STATUS,
+    titles:{},
+    hero:[],
+    cont:[],
+    rows:{trend:[],anime:[],new:[]}
+  },
+  /* каталог: тайтлов нет — страница рисует пустое состояние */
+  catalog:{status:STATUS,titles:{}},
+  /* страница тайтла: карточка-заглушка без данных */
+  title:{
+    status:STATUS,
+    titles:{},
+    tp:{id:null,title:''},
+    stills:[],
+    chars:[],
+    castPeople:[],
+    chronology:[],
+    seasons:[],
+    similar:[],
+    popular:[]
+  },
+  /* манга */
+  manga:{
+    now:new Date().toISOString(),
+    status:MANGA_STATUS,
+    statusFull:MANGA_STATUS_FULL,
+    titles:{}
+  },
+  /* персона */
+  person:{status:STATUS,titles:{},persons:{}},
+  /* подборки: пустые списки */
+  colls:{key:"kuvion_colls_v1",posters:{},demo:[],seed:[]},
+  /* «Мой список» и подборки-страницы */
+  mylist:{status:STATUS,titles:{}},
+  collections:{status:STATUS,items:[],posters:{},titles:{}},
+  collnew:{status:STATUS,items:[],posters:{},titles:{}},
+  /* расписание: пустая сетка недели */
+  schedule:{
+    status:STATUS,
+    titles:{},
+    grid:[1,2,3,4,5,6,7].map(function(wd){return{wd:wd,day:DAY[wd],items:[]}})
+  },
+  /* поиск (страница выдачи читает те же поля, что и главная:
+     hero/cont/rows — совместимость разметки, результаты — из API) */
+  search:{
+    status:STATUS,
+    titles:{},
+    persons:{},
+    hero:[],
+    cont:[],
+    rows:{trend:[],anime:[],new:[]}
+  },
+  /* уведомления (требуется вход — 401, список пуст) */
+  notifs:{
+    status:STATUS,
+    items:[],
+    titles:{},
+    hero:[],
+    cont:[],
+    rows:{trend:[],anime:[],new:[]}
+  },
+  /* профиль */
+  profile:{status:STATUS,titles:{},user:null,stats:{titles:0}},
+  /* настройки */
+  settings:{
+    status:STATUS,
+    titles:{},
+    settings:{appearance:{},cardSize:"m",anim:{},notify:{}}
+  },
+  /* Kuvion+ */
+  plus:{
+    status:STATUS,
+    titles:{},
+    plans:[],
+    plus:false,
+    hero:[],
+    cont:[],
+    rows:{trend:[],anime:[],new:[]}
+  }
 };
 })();

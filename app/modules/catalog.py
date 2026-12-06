@@ -18,6 +18,7 @@ from app.models.catalog import (
     Country, Episode, ExternalId, Franchise, Genre, Person, Role, ScheduleSlot,
     Season, SimilarTitle, Title, TitleCountry, TitleGenre,
 )
+from app.models.manga import MANGA_KIND_RU, MangaTitle
 from app.models.players import WatchProgress
 from app.models.social import Collection, ListStatus
 
@@ -359,10 +360,18 @@ async def countries(db: DbDep):
 @router.get("/search")
 async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page: int = 1):
     """Понимает: названия (рус/ориг), ссылки Кинопоиска/Shikimori, голые внешние ID,
-    персоны, подборки. Возвращает группы, как движок поиска фронта."""
+    персоны, подборки. Возвращает группы, как движок поиска фронта.
+    Формат группы единый: {"count": N, "items": [...]}, в т.ч. для пустого q."""
     q = q.strip()
+    empty_groups = {
+        "titles": {"count": 0, "items": []},
+        "manga": {"count": 0, "items": []},
+        "persons": {"count": 0, "items": []},
+        "collections": {"count": 0, "items": []},
+        "query": q,
+    }
     if not q:
-        return {"titles": [], "persons": [], "collections": []}
+        return empty_groups
 
     like = f"%{q.lower()}%"
     # внешние ID: «258687», «kinopoisk.ru/film/258687», «shikimori.one/animes/16498»
@@ -400,6 +409,14 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     p_total = await db.scalar(select(func.count()).select_from(p_stmt.subquery()))
     p_rows = await db.scalars(p_stmt.limit(2 if not full else 20))
 
+    # манга (манга/манхва/маньхуа): русское и оригинальное название
+    m_stmt = select(MangaTitle).where(or_(
+        func.lower(MangaTitle.name_ru).like(like),
+        func.lower(func.coalesce(MangaTitle.name_orig, "")).like(like),
+    )).order_by(desc(MangaTitle.popularity))
+    m_total = await db.scalar(select(func.count()).select_from(m_stmt.subquery()))
+    m_rows = await db.scalars(m_stmt.limit(3 if not full else 20))
+
     # подборки (публичные + свои, если авторизован)
     c_conds = [Collection.is_public.is_(True)]
     if user:
@@ -410,6 +427,12 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
 
     return {
         "titles": {"count": total_titles or 0, "items": [title_card(t) for t in title_rows]},
+        "manga": {"count": m_total or 0, "items": [{
+            "id": m.id, "title": m.name_ru, "alt": m.name_orig,
+            "kind": m.kind, "kindRu": MANGA_KIND_RU.get(m.kind, m.kind),
+            "year": m.year, "chapters": m.chapters,
+            "rating": m.rating, "img": m.poster_url,
+        } for m in m_rows]},
         "persons": {"count": p_total or 0, "items": [{
             "id": p.id, "title": p.name_ru, "alt": p.name_orig,
             "kind": p.kind, "img": p.photo_url,

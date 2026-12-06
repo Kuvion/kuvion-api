@@ -546,8 +546,11 @@ def repatch_v21(root: Path, rel: str) -> bool:
             return False
     elif rel == "catalog/index.html":
         ok = True
+        # каталог пересобран (серверные фильтры через /api/v1/titles):
+        # старые якоря защиты фильтров в нём больше не встречаются —
+        # пропускаем тихо, это не ошибка (идемпотентность)
         for old, new in CATALOG_FIXES:
-            text, step = _rep(text, old, new, f"{rel}: защита фильтров", required=True)
+            text, step = _rep(text, old, new, f"{rel}: защита фильтров", required=False)
             ok = ok and step
         text, step = _rep(text, CATALOG_POSTERCARD_OLD, CATALOG_POSTERCARD_NEW,
                           f"{rel}: posterCard (год null)", required=False)
