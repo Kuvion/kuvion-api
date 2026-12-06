@@ -21,6 +21,7 @@ from app.models.catalog import (
 from app.models.manga import MANGA_KIND_RU, MangaTitle
 from app.models.players import WatchProgress
 from app.models.social import Collection, ListStatus
+from app.services.normalize import normalize_title, score_name
 
 router = APIRouter(tags=["catalog"])
 
@@ -102,6 +103,41 @@ async def _user_progress(db, user, title_id: int) -> dict | None:
             "voice": row.voice, "pct": round(row.position_pct, 3)}
 
 
+# ---------- поиск: вспомогательное ----------
+
+# кандидатов для скоринга в Python берём не больше этого (как LIMIT 300
+# в старом каталоге — поисковый LIKE по блобу и так отсекает почти всё)
+SEARCH_CANDIDATE_CAP = 400
+
+
+def _name_score(nq: str, t: Title) -> int:
+    """Лучший балл по всем названиям тайтла (рус/ориг/альтернативные)."""
+    names = [t.name_ru, t.name_orig, *(t.alt_names or [])]
+    return max((score_name(nq, normalize_title(n)) for n in names if n), default=0)
+
+
+def _has_kinopoisk(t: Title) -> bool:
+    return any(e.source == "kinopoisk" for e in (t.external or []))
+
+
+async def _match_genre_ids(db, wanted_lower: list[str]) -> list[int]:
+    """id жанров, чьё имя/слаг совпадает с одним из wanted (в нижнем регистре).
+
+    Сравнение в Python, а не в SQL lower(): portable PostgreSQL с --locale=C
+    не умеет lower() для кириллицы — русский фильтр по жанрам молчал бы.
+    """
+    rows = await db.execute(select(Genre.id, Genre.name_ru, Genre.slug))
+    return [
+        gid for gid, name_ru, slug in rows
+        if (name_ru or "").lower() in wanted_lower or (slug or "").lower() in wanted_lower
+    ]
+
+
+async def _match_country_ids(db, wanted_lower: list[str]) -> list[int]:
+    rows = await db.execute(select(Country.id, Country.name_ru))
+    return [cid for cid, name_ru in rows if (name_ru or "").lower() in wanted_lower]
+
+
 # ---------- список тайтлов (каталог) ----------
 
 @router.get("/titles")
@@ -125,26 +161,39 @@ async def list_titles(
             conds.append(Title.kind.in_(kinds))
     if genre:
         # несколько жанров — все должны быть у тайтла (AND), как в панели
-        # фильтров каталога фронта; имя или слаг — без разницы
+        # фильтров каталога фронта; имя или слаг — без разницы.
+        # Сопоставление имени — в Python (см. _match_genre_ids)
         for name in [g.strip().lower() for g in genre.split(",") if g.strip()]:
-            conds.append(Title.id.in_(select(TitleGenre.title_id).where(
-                or_(func.lower(Genre.name_ru) == name, func.lower(Genre.slug) == name)
-            ).join(Genre, Genre.id == TitleGenre.genre_id)))
+            g_ids = await _match_genre_ids(db, [name])
+            if not g_ids:
+                conds.append(Title.id < 0)  # жанр не найден — пусто
+                continue
+            conds.append(Title.id.in_(
+                select(TitleGenre.title_id).where(TitleGenre.genre_id.in_(g_ids))
+            ))
     if exclude_genre:
         names = [g.strip().lower() for g in exclude_genre.split(",") if g.strip()]
-        conds.append(~Title.id.in_(select(TitleGenre.title_id).where(
-            func.lower(Genre.name_ru).in_(names)
-        ).join(Genre, Genre.id == TitleGenre.genre_id)))
+        g_ids = await _match_genre_ids(db, names)
+        if g_ids:
+            conds.append(~Title.id.in_(
+                select(TitleGenre.title_id).where(TitleGenre.genre_id.in_(g_ids))
+            ))
     if country:
         names = [c.strip().lower() for c in country.split(",") if c.strip()]
-        conds.append(Title.id.in_(select(TitleCountry.title_id).where(
-            func.lower(Country.name_ru).in_(names)
-        ).join(Country, Country.id == TitleCountry.country_id)))
+        c_ids = await _match_country_ids(db, names)
+        if c_ids:
+            conds.append(Title.id.in_(
+                select(TitleCountry.title_id).where(TitleCountry.country_id.in_(c_ids))
+            ))
+        else:
+            conds.append(Title.id < 0)  # страна не найдена — пусто
     if exclude_country:
         names = [c.strip().lower() for c in exclude_country.split(",") if c.strip()]
-        conds.append(~Title.id.in_(select(TitleCountry.title_id).where(
-            func.lower(Country.name_ru).in_(names)
-        ).join(Country, Country.id == TitleCountry.country_id)))
+        c_ids = await _match_country_ids(db, names)
+        if c_ids:
+            conds.append(~Title.id.in_(
+                select(TitleCountry.title_id).where(TitleCountry.country_id.in_(c_ids))
+            ))
 
     if era:
         if era == "old":
@@ -164,23 +213,34 @@ async def list_titles(
     if franchise:
         conds.append(Title.franchise_id == franchise)
     if q:
-        like = f"%{q.strip().lower()}%"
-        conds.append(or_(
-            func.lower(Title.name_ru).like(like),
-            func.lower(func.coalesce(Title.name_orig, "")).like(like),
-        ))
+        # поиск по нормализованному блобу — не зависит от локали БД и учитывает
+        # альтернативные названия (name_ru + name_orig + alt_names)
+        like = f"%{normalize_title(q)}%"
+        conds.append(Title.search_blob.like(like))
 
+    # ---------- сортировка: как в старой версии (_SORT_SQL) ----------
+    # COALESCE-схема старого каталога: NULL/пусто → 0 → В КОНЕЦ выдачи.
+    # Поэтому тайтлы без рейтинга не вылезают первыми при «по рейтингу»,
+    # а kodik-минималки без голосов (индийские сериалы и старые записи)
+    # при «по популярности» уходят в самый конец. id в хвосте — стабильная
+    # пагинация (как canonical_id в старой версии).
+    voted = func.coalesce(Title.vote_count, 0)
+    rated = func.coalesce(Title.rating, 0)
     order = {
-        "pop": desc(Title.popularity),
-        "rating": desc(Title.rating),
-        "new": desc(Title.created_at),
-        "year": desc(Title.year),
-        "alpha": asc(func.lower(Title.name_ru)),
+        # «популярные» (дефолт): голоса TMDB, затем рейтинг, затем id
+        "pop": [voted.desc(), rated.desc(), Title.id],
+        # «по рейтингу»: рейтинг (без рейтинга — в конец), добор голосами
+        "rating": [rated.desc(), voted.desc(), Title.id],
+        # «сначала новые»: по дате появления записи в каталоге
+        "new": [Title.created_at.desc(), Title.id],
+        # «по году»: год (без года — в конец), добор голосами, id
+        "year": [func.coalesce(Title.year, 0).desc(), voted.desc(), Title.id],
+        "alpha": [func.lower(Title.name_ru), Title.id],
     }[sort if sort in ("pop", "rating", "new", "year", "alpha") else "pop"]
 
     stmt = select(Title).where(*conds) if conds else select(Title)
     total = await db.scalar(select(func.count()).select_from(stmt.subquery()))
-    rows = await db.scalars(stmt.order_by(order).offset(pg.offset).limit(pg.limit))
+    rows = await db.scalars(stmt.order_by(*order).offset(pg.offset).limit(pg.limit))
     items = [title_card(t) for t in rows]
     if random_pick:
         rnd = await db.scalars(stmt.order_by(func.random()).limit(random_pick))
@@ -223,7 +283,7 @@ async def get_title(title_id: int, db: DbDep, user: OptionalUser):
 
 @router.get("/titles/{title_id}/chronology")
 async def chronology(title_id: int, db: DbDep):
-    """Хронология франшизы: [{t: карточка, kind: «Сезон 1»|«OVA»|«Фильм», current: bool}]"""
+    """Хронология франшизы: [{t: карточка, kind: «Сезон 1»|«OVA»|«Фильм", current: bool}]"""
     t = await _load_title(db, title_id)
     if not t.franchise_id:
         return {"franchise": None, "items": []}
@@ -355,13 +415,20 @@ async def countries(db: DbDep):
     return {"items": [{"name": name, "count": cnt} for name, cnt in rows]}
 
 
-# ---------- поиск (единый: тайтлы + персоны + подборки) ----------
+# ---------- поиск (единый: тайтлы + персоны + манга + подборки) ----------
 
 @router.get("/search")
 async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page: int = 1):
-    """Понимает: названия (рус/ориг), ссылки Кинопоиска/Shikimori, голые внешние ID,
-    персоны, подборки. Возвращает группы, как движок поиска фронта.
-    Формат группы единый: {"count": N, "items": [...]}, в т.ч. для пустого q."""
+    """Понимает: названия (рус/ориг/альтернативные, с опечатками), ссылки
+    Кинопоиска/Shikimori, голые внешние ID, персоны, мангу, подборки.
+
+    Схема как в старой версии: кандидаты — LIKE по нормализованному блобу
+    всех названий (не зависит от локали БД; portable PostgreSQL с
+    --locale=C не умеет lower() для кириллицы), дальше точная релевантность
+    в Python (точное/префикс/подстрока, иначе допуск на опечатки).
+    Возвращает группы, как движок поиска фронта.
+    Формат группы единый: {"count": N, "items": [...]}, в т.ч. для пустого q.
+    """
     q = q.strip()
     empty_groups = {
         "titles": {"count": 0, "items": []},
@@ -373,7 +440,12 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     if not q:
         return empty_groups
 
-    like = f"%{q.lower()}%"
+    nq = normalize_title(q)
+    if not nq and not any(ch.isdigit() for ch in q):
+        return empty_groups  # только пунктуация/пробелы
+
+    like = f"%{nq}%"
+
     # внешние ID: «258687», «kinopoisk.ru/film/258687», «shikimori.one/animes/16498»
     digits = "".join(ch for ch in q if ch.isdigit())
     ext_conds = []
@@ -383,50 +455,78 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
             ext_conds = [ExternalId.source == "shikimori", ExternalId.value == digits]
         elif "kinopoisk" in q or "film" in q or "series" in q:
             ext_conds = [ExternalId.source == "kinopoisk", ExternalId.value == digits]
-    title_conds = [
-        func.lower(Title.name_ru).like(like),
-        func.lower(func.coalesce(Title.name_orig, "")).like(like),
-    ]
-    if ext_conds:
-        matched = select(ExternalId.title_id).where(and_(*ext_conds)) if len(ext_conds) > 1 \
-            else select(ExternalId.title_id).where(ext_conds[0])
-        title_conds.append(Title.id.in_(matched))
 
-    stmt = select(Title).where(or_(*title_conds)).options(
+    # ---- тайтлы: кандидаты -> скоринг в Python ----
+    t_conds = [Title.search_blob.like(like)]
+    if ext_conds:
+        t_conds.append(Title.id.in_(select(ExternalId.title_id).where(and_(*ext_conds))))
+
+    stmt = select(Title).where(or_(*t_conds)).options(
         selectinload(Title.genres), selectinload(Title.countries)
     )
     total_titles = await db.scalar(select(func.count()).select_from(stmt.subquery()))
     limit = 30 if full else 5
-    title_rows = await db.scalars(
-        stmt.order_by(desc(Title.popularity)).offset((page - 1) * limit if full else 0).limit(limit)
-    )
+    candidates = list(await db.scalars(
+        stmt.order_by(desc(Title.vote_count), desc(Title.popularity)).limit(SEARCH_CANDIDATE_CAP)
+    ))
 
-    # персоны
-    p_stmt = select(Person).where(or_(
-        func.lower(Person.name_ru).like(like),
-        func.lower(func.coalesce(Person.name_orig, "")).like(like),
-    )).order_by(desc(Person.id))
+    def _ranked(rows: list[Title], by_ext_ids: set[int]) -> list[Title]:
+        """Отсортировать по релевантности: балл > прямое совпадение по
+        внешнему ID > наличие ID Кинопоиска (как в старом каталоге) > популярность."""
+        ranked = []
+        for t in rows:
+            score = _name_score(nq, t) if nq else 0
+            if not score and t.id not in by_ext_ids:
+                continue
+            rank = max(score, 96 if t.id in by_ext_ids else 0)
+            ranked.append((rank, _has_kinopoisk(t), t.vote_count or 0, t))
+        ranked.sort(key=lambda p: (p[0], p[1], p[2]), reverse=True)
+        return [t for *_, t in ranked]
+
+    ext_ids: set[int] = set()
+    if ext_conds:
+        ext_ids = set(await db.scalars(select(ExternalId.title_id).where(and_(*ext_conds))))
+    title_rows = _ranked(candidates, ext_ids)
+
+    # подстрочных совпадений нет → нечёткий поиск по триграммам (pg_trgm)
+    if not title_rows and nq and db.bind is not None and db.bind.dialect.name == "postgresql":
+        try:
+            fuzzy = list(await db.scalars(
+                select(Title)
+                .where(Title.search_blob.op("%")(nq))
+                .options(selectinload(Title.genres), selectinload(Title.countries))
+                .order_by(desc(Title.vote_count), desc(Title.popularity))
+                .limit(SEARCH_CANDIDATE_CAP)
+            ))
+            title_rows = _ranked(fuzzy, ext_ids)
+        except Exception:  # noqa: BLE001 — нет pg_trgm: остаёмся без нечёткого поиска
+            title_rows = []
+
+    start = (page - 1) * limit if full else 0
+    page_titles = title_rows[start:start + limit]
+
+    # ---- персоны ----
+    p_stmt = select(Person).where(Person.search_blob.like(like)).order_by(desc(Person.id))
     p_total = await db.scalar(select(func.count()).select_from(p_stmt.subquery()))
-    p_rows = await db.scalars(p_stmt.limit(2 if not full else 20))
+    p_rows = await db.scalars(p_stmt.limit(20 if full else 2))
 
-    # манга (манга/манхва/маньхуа): русское и оригинальное название
-    m_stmt = select(MangaTitle).where(or_(
-        func.lower(MangaTitle.name_ru).like(like),
-        func.lower(func.coalesce(MangaTitle.name_orig, "")).like(like),
-    )).order_by(desc(MangaTitle.popularity))
+    # ---- манга (манга/манхва/маньхуа) ----
+    m_stmt = select(MangaTitle).where(MangaTitle.search_blob.like(like)).order_by(
+        desc(MangaTitle.popularity)
+    )
     m_total = await db.scalar(select(func.count()).select_from(m_stmt.subquery()))
-    m_rows = await db.scalars(m_stmt.limit(3 if not full else 20))
+    m_rows = await db.scalars(m_stmt.limit(20 if full else 3))
 
-    # подборки (публичные + свои, если авторизован)
+    # ---- подборки (публичные + свои, если авторизован) ----
     c_conds = [Collection.is_public.is_(True)]
     if user:
         c_conds.append(Collection.user_id == user.id)
     c_stmt = select(Collection).where(or_(*c_conds), func.lower(Collection.title).like(like))
     c_total = await db.scalar(select(func.count()).select_from(c_stmt.subquery()))
-    c_rows = await db.scalars(c_stmt.limit(3 if not full else 20))
+    c_rows = await db.scalars(c_stmt.limit(20 if full else 3))
 
     return {
-        "titles": {"count": total_titles or 0, "items": [title_card(t) for t in title_rows]},
+        "titles": {"count": total_titles or 0, "items": [title_card(t) for t in page_titles]},
         "manga": {"count": m_total or 0, "items": [{
             "id": m.id, "title": m.name_ru, "alt": m.name_orig,
             "kind": m.kind, "kindRu": MANGA_KIND_RU.get(m.kind, m.kind),
@@ -468,10 +568,12 @@ async def schedule(db: DbDep):
 
 @router.get("/home")
 async def home(db: DbDep, user: OptionalUser):
-    """Hero + ряды. У авторизованных первым рядом — «Продолжить просмотр»."""
+    """Hero + ряды (как /spaces/home, но списками; у авторизованных
+    первым рядом — «Продолжить просмотр»)."""
     popular = await db.scalars(
         select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
-        .where(Title.popularity > 0).order_by(desc(Title.popularity)).limit(12)
+        .where(Title.vote_count > 0)
+        .order_by(desc(Title.vote_count), desc(Title.rating), Title.id).limit(12)
     )
     pop_items = [title_card(t) for t in popular]
     hero = pop_items[0] if pop_items else None
