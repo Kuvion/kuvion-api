@@ -26,6 +26,12 @@ async def lifespan(_app: FastAPI):
 
     await seed_player_sources()
 
+    # добираем search_blob для записей, перенесённых из старой базы
+    # (NULL → вычисленный блоб); в фоне, чтобы не задерживать запуск
+    from app.core.db import backfill_search_blobs
+
+    backfill_task = asyncio.create_task(backfill_search_blobs())
+
     # каталог пуст + задан ключ TMDB → наполняем главную в фоне
     # (списки как в старой версии: тренды/популярное/топы/новинки/аниме).
     # Не блокирует запуск; при заполненном каталоге ничего не делает.
@@ -41,8 +47,9 @@ async def lifespan(_app: FastAPI):
         print(f"[kuvion] TMDB-автозапуск пропущен: {_ex}", flush=True)
 
     yield
-    if tmdb_task is not None and not tmdb_task.done():
-        tmdb_task.cancel()
+    for task in (backfill_task, tmdb_task):
+        if task is not None and not task.done():
+            task.cancel()
 
     # закрываем HTTP-клиенты внешних провайдеров, если они создавались
     from app.modules.players import close_providers

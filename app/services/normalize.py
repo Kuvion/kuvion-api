@@ -115,6 +115,72 @@ def kodik_type(type_str: str | None, genres: list[str] | None = None) -> tuple[s
     return coarse_type(t, genres)
 
 
+# ---------- поиск: блоб и релевантность (порт catalog_store.py старой версии) ----------
+
+def build_search_blob(*names: str | None, alt: list | None = None) -> str:
+    """Поисковый блоб: все нормализованные названия через пробел.
+
+    Считается в Python и хранится в колонке search_blob — поиск не зависит
+    от локали БД (portable PostgreSQL с --locale=C не умеет lower() для
+    кириллицы, поэтому SQL lower()/LIKE по name_ru ломал русский поиск).
+    """
+    parts = [normalize_title(n) for n in names if n]
+    parts += [normalize_title(str(a)) for a in (alt or []) if a]
+    return " ".join(p for p in parts if p)
+
+
+def _partial_ratio(q: str, n: str) -> float:
+    """Похожесть запроса на наилучший фрагмент строки n той же длины
+    (как partial_ratio из rapidfuzz): нужно, когда запрос с опечаткой —
+    начало длинного названия. Порт из старого catalog_store.py."""
+    from difflib import SequenceMatcher
+
+    short, long_ = (q, n) if len(q) <= len(n) else (n, q)
+    if not short:
+        return 0.0
+    best = 0.0
+    matcher = SequenceMatcher(None, short, long_)
+    for block in matcher.get_matching_blocks():
+        if block.size == 0:
+            continue
+        start = max(0, block.b - block.a)
+        window = long_[start:start + len(short)]
+        if not window:
+            continue
+        best = max(best, SequenceMatcher(None, short, window).ratio())
+        if best >= 0.999:
+            break
+    return best
+
+
+def score_name(q: str, n: str) -> int:
+    """Релевантность одного нормализованного названия относительно
+    нормализованного запроса: 100/94/88/78 — точное/префикс/подстрока/
+    обратная подстрока, иначе допуск на опечатки через коэффициент
+    схожести с адаптивным порогом (чем короче запрос, тем строже).
+    Порт _name_score из старого catalog_store.py."""
+    if not n or not q:
+        return 0
+    if n == q:
+        return 100
+    if n.startswith(q):
+        return 94
+    if q in n:
+        return 88
+    if n in q and len(n) >= max(3, len(q) * 0.6):
+        return 78
+    qlen = len(q)
+    threshold = 0.82 if qlen <= 4 else 0.72 if qlen <= 8 else 0.62
+    from difflib import SequenceMatcher
+
+    ratio = SequenceMatcher(None, q, n).ratio()
+    if ratio < threshold and len(n) > qlen * 1.3:
+        ratio = max(ratio, _partial_ratio(q, n) - 0.06)
+    if ratio >= threshold:
+        return int(ratio * 80)
+    return 0
+
+
 def best_description(a: str | None, b: str | None) -> str | None:
     """Описание: остаётся более длинное (правило старого _merge_records)."""
     a = (a or "").strip()
