@@ -65,15 +65,15 @@ API_URL_JSON = '{\n  "apiUrl": "http://127.0.0.1:8000",\n  "version": 1\n}\n'
 
 # страница → (записи входа в порядке появления, пространства для start())
 PAGES = {
-    "index.html": ([("KUV", "home")], ["home"]),
-    "catalog/index.html": ([("KUV", "catalog")], ["catalog"]),
-    "title/index.html": ([("KVCL", "colls"), ("KUV", "title")], ["colls", "title"]),
-    "manga/index.html": ([("KUV", "manga")], ["manga"]),
-    "mylist/index.html": ([("KUV", "mylist")], ["mylist"]),
-    "collections/index.html": ([("KVCL", "colls"), ("KUV", "collections")], ["colls", "collections"]),
-    "collections/new/index.html": ([("KUV", "collnew")], ["collnew"]),
-    "schedule/index.html": ([("KUV", "schedule")], ["schedule"]),
-    "person/index.html": ([("KUV", "person")], ["person"]),
+    "index.html": (["KUV", "home"]], ["home"]),
+    "catalog/index.html": (["KUV", "catalog"]], ["catalog"]),
+    "title/index.html": (["KVCL", "colls"], ["KUV", "title"]], ["colls", "title"]),
+    "manga/index.html": (["KUV", "manga"]], ["manga"]),
+    "mylist/index.html": (["KUV", "mylist"]], ["mylist"]),
+    "collections/index.html": (["KVCL", "colls"], ["KUV", "collections"]], ["colls", "collections"]),
+    "collections/new/index.html": (["KUV", "collnew"]], ["collnew"]),
+    "schedule/index.html": (["KUV", "schedule"]], ["schedule"]),
+    "person/index.html": (["KUV", "person"]], ["person"]),
 }
 
 DATA_INCLUDE = '<script src="/assets/kuvion-data.js"></script>'
@@ -160,6 +160,16 @@ except ImportError:  # запуск из другого cwd
     _mod = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(_mod)
     _repatch_v21 = _mod.repatch_v21
+
+try:
+    from patch_v22 import repatch_v22 as _repatch_v22
+except ImportError:  # запуск из другого cwd
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        "patch_v22", Path(__file__).resolve().parent / "patch_v22.py")
+    _mod2 = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod2)
+    _repatch_v22 = _mod2.repatch_v22
 
 
 def autoexports(code: str, var_names: list) -> str:
@@ -400,6 +410,10 @@ def main() -> None:
         else:
             fail += 1
         if _repatch_v21(ROOT, rel):
+            ok += 1
+        else:
+            fail += 1
+        if _repatch_v22(ROOT, rel):
             ok += 1
         else:
             fail += 1
