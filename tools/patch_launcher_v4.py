@@ -88,7 +88,7 @@ def main() -> int:
             print(f"[patch] фрагмент {i} не найден — launcher.pyw отличается от ожидаемого")
             print("[patch] возьми launcher.pyw из ветки fix/search-launcher-keys (git pull)")
             return 1
-    LAUNCHER.write_text(src, encoding="utf-8", newline="\\n")
+    LAUNCHER.write_text(src, encoding="utf-8", newline="\n")
     print(f"[patch] готово: применено {applied}, уже было {skipped}")
     import py_compile
     py_compile.compile(str(LAUNCHER), doraise=True)
