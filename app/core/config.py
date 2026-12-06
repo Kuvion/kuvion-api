@@ -3,10 +3,26 @@
 Приоритет (что важнее): keys.json → переменные окружения / .env → дефолты.
 
 keys.json лежит в корне репозитория (в git не попадает, см. .gitignore).
-Формат — см. keys.example.json:
+Принимаются ОБА формата (см. keys.example.json):
+
+1) Старый api_keys.json со старой версии сайта — кладётся как есть, целиком:
+    {
+      "admin": {"password": "...", "secret": "..."},
+      "kinopoisk_unofficial": {
+        "site_keys": ["ключ1", "ключ2"],
+        "builder_keys": ["ключ3"]
+      },
+      "poiskkino": {"site_keys": ["..."], "builder_keys": ["..."]},
+      "tmdb": "...",
+      "google": {"client_id": "...", "client_secret": "..."},
+      "telegram": {"bot_token": "...", "chat_id": "..."}
+    }
+
+2) Плоский формат (все ключи верхнего уровня):
     {
       "kinopoisk": ["ключ1", "ключ2"],
       "kodik": "",
+      "tmdb": "...",
       "github": "github_pat_...",
       "google_client_id": "",
       "google_client_secret": ""
@@ -21,7 +37,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT = Path(__file__).resolve().parent.parent.parent  # корень kuvion-api
 KEYS_FILE = ROOT / "keys.json"
 
-# ключ в keys.json → поле настроек (пустые значения игнорируются)
+# ключ в keys.json (плоский формат) → поле настроек (пустые значения игнорируются)
 KEYS_MAP = {
     "kinopoisk": "kinopoisk_token",
     "kinopoisk_token": "kinopoisk_token",
@@ -34,18 +50,61 @@ KEYS_MAP = {
     "github_token": "github_token",
     "google_client_id": "google_client_id",
     "google_client_secret": "google_client_secret",
+    "admin_password": "admin_password",
+    "admin_secret": "admin_secret",
+    "poiskkino_token": "poiskkino_token",
+    "telegram_bot_token": "telegram_bot_token",
+    "telegram_chat_id": "telegram_chat_id",
+}
+
+# вложенный путь в старом api_keys.json → поле настроек
+NESTED_KEYS_MAP = {
+    ("admin", "password"): "admin_password",
+    ("admin", "secret"): "admin_secret",
+    ("kinopoisk_unofficial", "site_keys"): "kinopoisk_token",
+    ("kinopoisk_unofficial", "builder_keys"): "kinopoisk_builder_token",
+    ("poiskkino", "site_keys"): "poiskkino_token",
+    ("poiskkino", "builder_keys"): "poiskkino_builder_token",
+    ("telegram", "bot_token"): "telegram_bot_token",
+    ("telegram", "chat_id"): "telegram_chat_id",
+    ("google", "client_id"): "google_client_id",
+    ("google", "client_secret"): "google_client_secret",
 }
 
 
+def _apply_nested_keys(data: dict, values: dict) -> None:
+    """Разбирает вложенный формат старого api_keys.json."""
+    for path, field in NESTED_KEYS_MAP.items():
+        node: object = data
+        for part in path:
+            if not isinstance(node, dict):
+                node = None
+                break
+            node = node.get(part)
+        if node in (None, "", [], {}):
+            continue
+        if isinstance(node, list):  # site_keys: ["k1", "k2"] → "k1,k2"
+            node = ",".join(str(v).strip() for v in node if str(v).strip())
+            if not node:
+                continue
+        values[field] = str(node).strip()
+
+
 def _apply_keys_json(values: dict) -> None:
-    """Дописывает в values ключи из keys.json (если файл есть и читается)."""
+    """Дописывает в values ключи из keys.json (если файл есть и читается).
+
+    Поддерживает старый вложенный api_keys.json и новый плоский формат.
+    """
     try:
         data = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
     if not isinstance(data, dict):
         return
+    _apply_nested_keys(data, values)
     for key, val in data.items():
+        if isinstance(val, dict):
+            continue  # вложенные секции — в _apply_nested_keys
         field = KEYS_MAP.get(str(key).strip().lower())
         if field is None or val in (None, "", []):
             continue
@@ -60,7 +119,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     # --- БД ---
-    # Прод-режим: PostgreSQL (docker-compose.yml поднимает kuvion:kuvion@localhost:5432/kuvion).
+    # Прод-режим: PostgreSQL (установленный или портативный, см. LOCAL_RUN.md;
+    # docker-compose.yml удалён — Docker больше не нужен).
     # Для смоук-тестов используется SQLite: sqlite+aiosqlite:///./test.db (задаётся в тестах).
     database_url: str = "postgresql+asyncpg://kuvion:kuvion@localhost:5432/kuvion"
 
@@ -108,6 +168,16 @@ class Settings(BaseSettings):
     kinobox_enabled: bool = True
     kinobox_base: str = "https://fbphdplay.top"
     kinobox_cache_ttl: int = 1800    # кэш списка плееров, сек
+
+    # --- из старого api_keys.json (парсятся сразу, используются по мере
+    # подключения модулей: админка/сборщик каталога, poiskkino, уведомления) ---
+    admin_password: str = ""          # вход в админку (модуль admin — на очереди)
+    admin_secret: str = ""            # подпись сессии админки
+    kinopoisk_builder_token: str = "" # отдельные ключи сборщика каталога
+    poiskkino_token: str = ""         # провайдер poiskkino (подключим позже)
+    poiskkino_builder_token: str = ""
+    telegram_bot_token: str = ""      # уведомления (подключим позже)
+    telegram_chat_id: str = ""
 
     # --- Модули (ядро + расширения) ---
     modules: str = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
