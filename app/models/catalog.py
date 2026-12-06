@@ -35,6 +35,9 @@ class Title(Base):
     name_ru: Mapped[str] = mapped_column(String(255), index=True)
     name_orig: Mapped[str | None] = mapped_column(String(255))
     alt_names: Mapped[list] = mapped_column(Json, default=list)  # альтернативные названия (поиск)
+    # нормализованные (нижний регистр, без пунктуации) все названия одним блобом —
+    # поиск по нему не зависит от локали БД (см. services/normalize.py::build_search_blob)
+    search_blob: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
     year: Mapped[int | None] = mapped_column(Integer, index=True)
     end_year: Mapped[int | None] = mapped_column(Integer)
@@ -182,6 +185,7 @@ class Person(Base):
     slug: Mapped[str] = mapped_column(String(128), unique=True)
     name_ru: Mapped[str] = mapped_column(String(255))
     name_orig: Mapped[str | None] = mapped_column(String(255))
+    search_blob: Mapped[str | None] = mapped_column(Text)  # как у Title — для поиска
     kind: Mapped[str] = mapped_column(String(16), default="people")  # seiyuu | people
     photo_url: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
@@ -226,3 +230,25 @@ class ScheduleSlot(Base):
     time: Mapped[str | None] = mapped_column(String(5))        # «22:30» или NULL — время неизвестно
     episode: Mapped[int | None] = mapped_column(Integer)       # номер выходящей серии
     is_final: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+# ---------- автозаполнение search_blob при вставке/изменении ----------
+# считается в Python — не зависит от локали БД (см. build_search_blob)
+
+from sqlalchemy import event  # noqa: E402
+
+from app.services.normalize import build_search_blob  # noqa: E402
+
+
+@event.listens_for(Title, "before_insert")
+@event.listens_for(Title, "before_update")
+def _title_search_blob(mapper, connection, target):  # noqa: ANN001
+    target.search_blob = build_search_blob(
+        target.name_ru, target.name_orig, alt=target.alt_names,
+    )
+
+
+@event.listens_for(Person, "before_insert")
+@event.listens_for(Person, "before_update")
+def _person_search_blob(mapper, connection, target):  # noqa: ANN001
+    target.search_blob = build_search_blob(target.name_ru, target.name_orig)
