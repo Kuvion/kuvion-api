@@ -22,7 +22,7 @@ api.* на fetch этих эндпоинтов — правки страниц �
 from datetime import datetime, timezone
 
 from fastapi import APIRouter
-from sqlalchemy import asc, desc, or_, select
+from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DbDep, OptionalUser
@@ -106,15 +106,64 @@ async def _load_titles(db, ids: list[int]) -> dict[int, Title]:
 
 # ---------- пространства ----------
 
+# порядок и заголовки рядов главной — как HOME_SECTIONS старой версии
+# (В тренде / Популярное сейчас / Лучшие по рейтингу / Новинки /
+# Популярные сериалы / Лучшие сериалы / Аниме). Списки строим из каталога
+# по тем же правилам, по которым старый сайт брал их у TMDB: популярность
+# = голоса, «лучшие» = рейтинг, «новинки» = свежие годы с голосами.
+HOME_ROW_LIMIT = 12   # старая версия брала 24 и после фильтра оставалось ~12
+
+
+async def _home_rows(db, base, voted, rated) -> dict[str, list[Title]]:
+    """Ряды главной по каталогу (механизм _rebuild_home_cache старой версии).
+
+    Старый сайт тянул списки у TMDB и мостил их в локальный каталог;
+    здесь каталог уже содержит те же данные (голоса/рейтинги из TMDB),
+    поэтому ряды собираются запросами: популярность — голоса, топы —
+    рейтинг. NULL-значения COALESCE-сятся в 0 — карточки без голосов
+    (kodik-минималки, индийские сериалы) в ряды главной не попадают.
+    """
+    from datetime import date
+
+    async def top(order: list, *conds, limit: int = HOME_ROW_LIMIT) -> list[Title]:
+        stmt = base
+        if conds:
+            stmt = stmt.where(*conds)
+        return list(await db.scalars(stmt.order_by(*order).limit(limit)))
+
+    pop_order = [voted.desc(), rated.desc(), Title.id]
+    rate_order = [rated.desc(), voted.desc(), Title.id]
+
+    cur_year = date.today().year
+    return {
+        # «В тренде» — самое популярное без разбора типа (как trending)
+        "trend": await top(pop_order, voted > 0),
+        # «Популярное сейчас» / «Лучшие по рейтингу» — фильмы
+        "popular": await top(pop_order, Title.kind == "film", voted > 0),
+        "top": await top(rate_order, Title.kind == "film", Title.rating.is_not(None)),
+        # «Новинки» — свежие по году и с голосами (как vote_count.gte у TMDB)
+        "new": await top(
+            [Title.year.desc(), voted.desc(), Title.id],
+            Title.kind == "film", Title.year >= cur_year - 1, voted >= 20,
+        ),
+        # «Популярные сериалы» / «Лучшие сериалы»
+        "series": await top(pop_order, Title.kind == "serial", voted > 0),
+        "topSeries": await top(rate_order, Title.kind == "serial", Title.rating.is_not(None)),
+        # «Аниме» — по популярности, как _catalog_anime_sync('pop')
+        "anime": await top(pop_order, Title.kind == "anime"),
+    }
+
+
 async def space_home(db, user) -> dict:
     base = select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
-    top = list(await db.scalars(base.order_by(desc(Title.popularity), desc(Title.rating)).limit(13)))
-    anime = list(await db.scalars(
-        base.where(Title.kind == "anime").order_by(desc(Title.popularity)).limit(5)))
-    fresh = list(await db.scalars(
-        base.where(Title.is_new.is_(True)).order_by(desc(Title.created_at)).limit(6)))
-    if not fresh:
-        fresh = list(await db.scalars(base.order_by(desc(Title.created_at)).limit(6)))
+    voted = func.coalesce(Title.vote_count, 0)
+    rated = func.coalesce(Title.rating, 0)
+    rows_data = await _home_rows(db, base, voted, rated)
+
+    # hero — первые карточки самого популярного ряда (как trending[0] у старой)
+    top = rows_data["trend"] or list(await db.scalars(
+        base.order_by(rated.desc(), Title.id).limit(13)))
+    hero_cards = top[:5] if top else []
 
     # «Продолжить просмотр» — только у авторизованных
     cont: list[dict] = []
@@ -139,26 +188,30 @@ async def space_home(db, user) -> dict:
                 "left": "Продолжить",
             })
 
-    ids = [t.id for t in top + anime + fresh]
+    row_titles: list[Title] = []
+    for items in rows_data.values():
+        row_titles.extend(items)
+    ids = [t.id for t in row_titles + hero_cards]
     statuses = await _user_statuses(db, user, ids)
+    rows = {key: [space_card(t, statuses.get(t.id)) for t in items]
+            for key, items in rows_data.items()}
     return {
         "status": STATUS,
-        "titles": _cards_dict(top, statuses),
-        "hero": [space_card(t, statuses.get(t.id)) for t in top[:5]],
+        "titles": _cards_dict(row_titles, statuses),
+        "hero": [space_card(t, statuses.get(t.id)) for t in hero_cards],
         "cont": cont,
-        "rows": {
-            "trend": [space_card(t, statuses.get(t.id)) for t in top[:9]],
-            "anime": [space_card(t, statuses.get(t.id)) for t in anime],
-            "new": [space_card(t, statuses.get(t.id)) for t in fresh],
-        },
+        "rows": rows,
     }
 
 
 async def space_catalog(db, user, limit: int = 60) -> dict:
+    # порядок выдачи — как дефолтная сортировка старого каталога:
+    # голоса → рейтинг → id (kodik-минималки в самом конце)
     rows = await db.scalars(
         select(Title)
         .options(selectinload(Title.genres), selectinload(Title.countries))
-        .order_by(desc(Title.popularity), desc(Title.rating))
+        .order_by(func.coalesce(Title.vote_count, 0).desc(),
+                  func.coalesce(Title.rating, 0).desc(), Title.id)
         .limit(max(1, min(limit, 200)))
     )
     titles = list(rows)
@@ -170,7 +223,9 @@ async def space_title(db, user, key: str = "") -> dict:
     # без id — самый популярный тайтл (страница /title/ открыта напрямую)
     if not key:
         top = await db.scalar(
-            select(Title).order_by(desc(Title.popularity), desc(Title.rating)).limit(1)
+            select(Title).order_by(
+                func.coalesce(Title.vote_count, 0).desc(),
+                func.coalesce(Title.rating, 0).desc(), Title.id).limit(1)
         )
         if not top:
             raise ApiError("not_found", "В базе нет ни одного тайтла", 404)
@@ -208,16 +263,21 @@ async def space_title(db, user, key: str = "") -> dict:
         select(Title)
         .options(selectinload(Title.genres), selectinload(Title.countries))
         .where(Title.kind == t.kind, Title.id != t.id,
-               or_(Title.popularity > 0, Title.rating.is_not(None)))
-        .order_by(desc(Title.rating), desc(Title.popularity)).limit(7)
+               or_(Title.vote_count > 0, Title.rating.is_not(None)))
+        .order_by(func.coalesce(Title.rating, 0).desc(),
+                  func.coalesce(Title.vote_count, 0).desc(), Title.id).limit(7)
     ))
     related_ids = {x.id for x in related}
     related.extend(x for x in similar if x.id not in related_ids)
 
+    # «популярное» — по голосам (как сортировка каталога «популярные»);
+    # тайтлы без рейтинга/голосов не вылезают первыми
     popular = list(await db.scalars(
         select(Title)
         .options(selectinload(Title.genres), selectinload(Title.countries))
-        .where(Title.id != t.id).order_by(desc(Title.rating)).limit(4)
+        .where(Title.id != t.id)
+        .order_by(func.coalesce(Title.vote_count, 0).desc(),
+                  func.coalesce(Title.rating, 0).desc(), Title.id).limit(4)
     ))
 
     chars, cast = [], []
