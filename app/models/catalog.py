@@ -210,7 +210,7 @@ class Role(Base):
     character_role: Mapped[str | None] = mapped_column(String(255))  # «Главный герой»
     character_photo: Mapped[str | None] = mapped_column(Text)
     position: Mapped[int] = mapped_column(Integer, default=0)
-    is_character: Mapped[bool] = mapped_column(Boolean, default=False)  # персонаж (с сейю) или актёр
+    is_character: Mapped[bool] = mapped_column(Boolean, default=False)  # персонаж (с сэйю) или актёр
 
     title: Mapped[Title] = relationship(back_populates="roles")
     person: Mapped[Person | None] = relationship(back_populates="roles")
