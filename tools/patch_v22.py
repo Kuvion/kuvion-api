@@ -12,9 +12,10 @@
      на динамический контейнер: сколько рядов прислал бэкенд — столько
      и нарисуется; пустые и неизвестные ключи пропускаются. «Все» у ряда
      ведёт в каталог с нужными фильтрами (?type=&sort=).
-  2. posterCard: защита от year=null и genres=null (та же правка, что
-     получила страница каталога в v2.1 — карточки бэкенда могут прийти
-     без года, «null» в подписи не печатаем).
+  2. posterCard: защита от year=null и genres=null — обе разновидности
+     функции (каталожная с title-атрибутом у жанров — правка v2.1 — и
+     домашняя без него). Фикс применяется независимо от рядов, поэтому
+     повторный прогон workflow доводит страницу до канона.
 
 Идемпотентно: повторный запуск не меняет уже пропатченную страницу.
 """
@@ -22,7 +23,7 @@ import re
 import sys
 from pathlib import Path
 
-try:  # переиспользуем правку posterCard из v2.1
+try:  # переиспользуем правку posterCard из v2.1 (каталожная разновидность)
     from patch_v21 import CATALOG_POSTERCARD_NEW, CATALOG_POSTERCARD_OLD
 except ImportError:  # запуск из другого cwd
     import importlib.util as _ilu
@@ -33,6 +34,69 @@ except ImportError:  # запуск из другого cwd
     _spec.loader.exec_module(_mod)
     CATALOG_POSTERCARD_OLD = _mod.CATALOG_POSTERCARD_OLD
     CATALOG_POSTERCARD_NEW = _mod.CATALOG_POSTERCARD_NEW
+
+
+# домашняя разновидность posterCard — без title-атрибута у cm-genres
+# (каталог и главная собирались из разных черновиков; правки v2.1
+# совпали только с каталожной, домашняя оставалась без защиты от null)
+HOME_POSTERCARD_OLD = """function posterCard(t){
+  const st=t.status?STATUS[t.status]:null;
+  return `
+  <article class="poster-card" tabindex="0" role="button" data-id="${t.id}" data-title="${t.title}" aria-label="${t.title}, ${t.year}">
+    <div class="poster-wrap">
+      <img class="poster-img" src="${t.poster}" alt="" loading="lazy">
+      <div class="poster-scrim"></div>
+      <div class="poster-spotlight"></div>
+      <span class="rating-pill rating-pill--${ratingCls(t.rating)}">${I.star} ${t.rating.toFixed(1)}</span>
+      ${t.isNew?'<span class="badge-new"><span class="bn-text">NEW</span></span>':''}
+      ${st?`<span class="status-chip status-chip--${t.status}"><span class="sc-dot"></span><span class="sc-t">${st}</span></span>`:''}
+      <button class="card-dots" data-dots title="Состояние тайтла" aria-label="Состояние тайтла" aria-haspopup="menu">${I.dots}</button>
+      <span class="card-play">${I.playBig}</span>
+    </div>
+    <div class="card-caption">
+      <p class="cc-title">${t.title}</p>
+      <p class="cc-meta">
+        <span>${t.year}</span><span class="cm-sep">·</span>
+        <span class="cm-type">${t.type}</span><span class="cm-sep">·</span>
+        <span class="cm-genres">${t.genres.join(', ')}</span>
+      </p>
+    </div>
+  </article>`;
+}
+"""
+
+HOME_POSTERCARD_NEW = """function posterCard(t){
+  const st=t.status?STATUS[t.status]:null;
+  const yearTxt=t.year==null?'':String(t.year);
+  return `
+  <article class="poster-card" tabindex="0" role="button" data-id="${t.id}" data-title="${t.title}" aria-label="${t.title}${yearTxt?', '+yearTxt:''}">
+    <div class="poster-wrap">
+      <img class="poster-img" src="${t.poster}" alt="" loading="lazy">
+      <div class="poster-scrim"></div>
+      <div class="poster-spotlight"></div>
+      <span class="rating-pill rating-pill--${ratingCls(t.rating)}">${I.star} ${t.rating.toFixed(1)}</span>
+      ${t.isNew?'<span class="badge-new"><span class="bn-text">NEW</span></span>':''}
+      ${st?`<span class="status-chip status-chip--${t.status}"><span class="sc-dot"></span><span class="sc-t">${st}</span></span>`:''}
+      <button class="card-dots" data-dots title="Состояние тайтла" aria-label="Состояние тайтла" aria-haspopup="menu">${I.dots}</button>
+      <span class="card-play">${I.playBig}</span>
+    </div>
+    <div class="card-caption">
+      <p class="cc-title">${t.title}</p>
+      <p class="cc-meta">
+        <span>${yearTxt}</span><span class="cm-sep">·</span>
+        <span class="cm-type">${t.type}</span><span class="cm-sep">·</span>
+        <span class="cm-genres">${(t.genres||[]).join(', ')}</span>
+      </p>
+    </div>
+  </article>`;
+}
+"""
+
+# все разновидности posterCard → защищённая (год/жанры могут отсутствовать)
+POSTERCARD_FIXES = (
+    (HOME_POSTERCARD_OLD, HOME_POSTERCARD_NEW),
+    (CATALOG_POSTERCARD_OLD, CATALOG_POSTERCARD_NEW),
+)
 
 
 # --- 1. разметка: три статичные секции рядов → динамический контейнер ---
@@ -95,8 +159,14 @@ wireRows();
 
 
 def patch_home(text: str) -> str:
+    # posterCard: применяем ВСЕГДА (независимо от рядов) — повторный прогон
+    # workflow доводит до канона страницу, у которой ряды уже на месте
+    for old, new in POSTERCARD_FIXES:
+        if old in text:
+            text = text.replace(old, new, 1)
+
     if "KVUION-LIVE-ROWS" in text:
-        return text  # уже применено
+        return text  # ряды уже применены — остальное не трогаем
 
     # разметка: [sectionTrend … баннер манги) → контейнер
     start = text.find(MARKUP_START)
@@ -112,10 +182,6 @@ def patch_home(text: str) -> str:
         raise ValueError("не найден блок инициализации рядов")
     text = text.replace(JS_OLD, JS_NEW, 1)
 
-    # posterCard: год/жанры могут отсутствовать в карточке бэкенда
-    if CATALOG_POSTERCARD_OLD in text:
-        text = text.replace(CATALOG_POSTERCARD_OLD, CATALOG_POSTERCARD_NEW, 1)
-
     return text
 
 
@@ -127,16 +193,16 @@ def repatch_v22(root: Path, rel: str) -> bool:
     if not path.exists():
         return True
     text = path.read_text(encoding="utf-8")
-    if "KVUION-LIVE-ROWS" in text:
-        print(f"OK {rel}: v2.2 уже на месте")
-        return True
     try:
         new_text = patch_home(text)
     except ValueError as ex:
         print(f"!! {rel}: {ex} — отмена")
         return False
-    path.write_text(new_text, encoding="utf-8")
-    print(f"OK {rel}: ряды главной динамические (v2.2), {len(new_text) - len(text):+d} байт")
+    if new_text != text:
+        path.write_text(new_text, encoding="utf-8")
+        print(f"OK {rel}: v2.2 применён (ряды/posterCard), {len(new_text) - len(text):+d} байт")
+    else:
+        print(f"OK {rel}: v2.2 уже на месте")
     return True
 
 
