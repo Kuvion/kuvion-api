@@ -21,9 +21,9 @@ copy .env.example .env
 ```
 
 В `.env` задать:
-- `DATABASE_URL` — PostgreSQL на localhost:5432 (kuvion/kuvion/kuvion).
-  Без Docker: обычный установленный PostgreSQL (README, «Вариант A»).
-  С Docker: `docker compose up -d`. Адрес один и тот же;
+- `DATABASE_URL` — PostgreSQL на localhost:5432 (kuvion/kuvion/kuvion):
+  обычный установленный PostgreSQL (README, «Вариант A») или портативный
+  (README, «Вариант C» / LOCAL_RUN.md — порт 5433);
 - `KINOPOISK_TOKEN` — один или несколько ключей через запятую (не обязательно
   для импорта, нужно для гидратора);
 - остальное — по желанию (Kodik работает без токена).

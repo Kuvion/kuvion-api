@@ -69,11 +69,11 @@ kuvion-api, как всё запустить и что уже подключен
 
 ## Запуск
 
-### Вариант А — всё руками (без Docker)
+### Вариант А — всё руками
 
 ```bash
-# 1. PostgreSQL: либо сервис Windows (installer с postgresql.org), либо
-#    docker compose up -d db
+# 1. PostgreSQL: сервис Windows (installer с postgresql.org)
+#    или портативный local\pgsql16 (LOCAL_RUN.md)
 # 2. venv + зависимости
 python -m venv venv && venv\Scripts\activate
 pip install -r requirements.txt
