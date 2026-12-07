@@ -166,6 +166,28 @@ async def run() -> None:
             assert len(r.json()["items"]) == 1
             assert r.json()["items"][0]["title"] == "Дюна", r.json()
 
+            # ---------- опечатка «без ъ»: нечёткие кандидаты мержатся ----------
+            # к LIKE-подстрочным ВСЕГДА, а не только при пустой выдаче
+            # (как в старом каталоге): иначе единственная точная подстрока
+            # («Сверх/Естественное» — там ъ нет в названии) глушит фолбэк,
+            # и настоящее «Сверхъестественное» не попадает в выдачу
+            async with get_sessionmaker()() as db:
+                db.add(Title(
+                    slug="kp:178707", kind="serial", name_ru="Сверхъестественное",
+                    name_orig="Supernatural", year=2005, popularity=80,
+                ))
+                db.add(Title(
+                    slug="kp:5072576", kind="film", name_ru="Сверх/Естественное",
+                    name_orig="Supernatural Academy", year=2022, popularity=70,
+                ))
+                await db.commit()
+
+            r = await client.get("/api/v1/search", params={"q": "сверхестественное"})
+            titles = [t["title"] for t in r.json()["titles"]["items"]]
+            assert "Сверхъестественное" in titles, r.json()
+            assert "Сверх/Естественное" in titles, r.json()
+            assert titles[0] == "Сверх/Естественное", r.json()  # точное совпадение выше
+
             # ---------- бэкфилл: search_blob=NULL (миграция старой базы) ----------
             from sqlalchemy import update
 
@@ -178,9 +200,11 @@ async def run() -> None:
                 )
                 await db.commit()
 
-            # блоб пуст → поиск не находит (core update не будит слушателя)
+            # блоб пуст → LIKE не находит, но Python-фолбэк скорит сами
+            # названия — тайтл всё равно находится: поиск не зависит от
+            # того, проснулся ли слушатель блоба при core-обновлении
             r = await client.get("/api/v1/search", params={"q": "дюна"})
-            assert r.json()["titles"]["count"] == 0, r.json()
+            assert r.json()["titles"]["count"] == 1, r.json()
 
             filled = await backfill_search_blobs()
             assert filled == 1, filled

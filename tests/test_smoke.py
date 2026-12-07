@@ -163,10 +163,12 @@ async def run() -> None:
             # приходят по сети (fbphdplay.top), в офлайн-тесте их нет;
             # офлайн-плееры (kodik iframe, anilibria HLS) — ниже
 
-            # resolve: anilibria HLS
+            # resolve: anilibria HLS — через наш прокси (CDN Anilibria
+            # отдаёт 503 на чужой Origin, напрямую hls.js не скачает)
             r = await client.post("/api/v1/players/resolve", headers=auth, json={
                 "title_id": tid, "source": "anilibria", "season": 1, "episode": 1})
             assert r.status_code == 200 and r.json()["kind"] == "hls", r.text
+            assert "/players/hls.m3u8?url=" in r.json()["url"], r.text
 
             # прогресс
             r = await client.put(f"/api/v1/players/progress/{tid}", headers=auth, json={

@@ -3,11 +3,187 @@
 Сеть не нужна: проверяются чистые функции маппинга и расшифровки.
 """
 from base64 import b64encode
+from urllib.parse import unquote
 
 from app.providers.anilibria import AnilibriaProvider, _extract_hls
 from app.providers.kodik import KodikProvider, decrypt_kodik_token
 from app.providers.kinopoisk import KinopoiskProvider
 from app.providers.shikimori import ShikimoriProvider, plain_text
+
+
+# ---------- HLS-прокси Anilibria (модуль players) ----------
+
+class _FakeRequest:
+    """Для _rewrite_playlist нужен только url_for."""
+
+    def url_for(self, name, **kw):
+        return {
+            "hls_proxy": "http://test/api/v1/players/hls",
+            "hls_proxy_m3u8": "http://test/api/v1/players/hls.m3u8",
+        }[name]
+
+
+def test_hls_playlist_rewrite():
+    from app.modules.players import _rewrite_playlist
+
+    text = "\n".join([
+        "#EXTM3U",
+        '#EXT-X-KEY:METHOD=AES-128,URI="key.key"',
+        "#EXTINF:10.0,",
+        "seg_000.ts",                          # относительная — от плейлиста
+        "https://cache-rfn.libria.fun/x/abs_00001.ts?token=1",  # абсолютная
+        "#EXT-X-ENDLIST",
+    ])
+    out = _rewrite_playlist(
+        _FakeRequest(), text, "https://cache-rfn.libria.fun/x/pl.m3u8?q=2"
+    )
+    lines = [l for l in out.splitlines() if l and not l.startswith("#")]
+    # сегменты — через прокси, query сохранён
+    assert lines == [
+        "http://test/api/v1/players/hls?url=https%3A%2F%2Fcache-rfn.libria.fun%2Fx%2Fseg_000.ts",
+        "http://test/api/v1/players/hls?url=https%3A%2F%2Fcache-rfn.libria.fun%2Fx%2Fabs_00001.ts%3Ftoken%3D1",
+    ]
+    # URI ключа тоже переписан (urljoin от плейлиста)
+    key = [l for l in out.splitlines() if l.startswith("#EXT-X-KEY")][0]
+    assert "url=https%3A%2F%2Fcache-rfn.libria.fun%2Fx%2Fkey.key" in key
+    # тег и атрибуты не тронуты
+    assert out.splitlines()[0] == "#EXTM3U"
+    assert "METHOD=AES-128" in key
+
+
+def test_hls_playlist_rewrite_master_variant():
+    """Master-плейлист: вложенные плейлисты и EXT-X-STREAM-INF."""
+    from app.modules.players import _rewrite_playlist
+
+    text = "\n".join([
+        "#EXTM3U",
+        '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720',
+        "720p/index.m3u8",
+    ])
+    out = _rewrite_playlist(
+        _FakeRequest(), text, "https://cache.libria.fun/v/master.m3u8"
+    )
+    seg = [l for l in out.splitlines() if l and not l.startswith("#")][0]
+    assert unquote(seg).endswith("/v/720p/index.m3u8")
+    assert seg.startswith("http://test/api/v1/players/hls?url=")
+
+
+def test_hls_host_whitelist():
+    from app.modules.players import _hls_host_allowed
+
+    assert _hls_host_allowed("https://cache-rfn.libria.fun/a.m3u8")
+    assert _hls_host_allowed("https://cache.libria.fun/a.m3u8")
+    assert _hls_host_allowed("http://yae.alibria.ru/hls/1.m3u8")
+    assert _hls_host_allowed("https://aniliberty.top/storage/x.jpg")
+    # чужие домены и подделки под наши — нельзя (анти-SSRF)
+    assert not _hls_host_allowed("https://evil.example.com/x.m3u8")
+    assert not _hls_host_allowed("https://libria.fun.evil.com/x.m3u8")
+    assert not _hls_host_allowed("https://evil.com/?u=https://cache.libria.fun")
+    assert not _hls_host_allowed("not a url")
+
+
+# ---------- прямой режим: сегменты мимо сервера ----------
+
+def test_swap_host():
+    from app.modules.players import _swap_host
+
+    assert _swap_host(
+        "https://cache-rfn.libria.fun/x/seg.ts?token=1", "cache.libria.fun"
+    ) == "https://cache.libria.fun/x/seg.ts?token=1"
+    # scheme и путь не трогаем
+    assert _swap_host("http://a.b/c", "d.e") == "http://d.e/c"
+
+
+def test_hls_playlist_rewrite_direct():
+    """direct_host: сегменты — абсолютные ссылки прямо на CDN-зеркало
+    с CORS, URI ключа — по-прежнему через прокси."""
+    from app.modules.players import _rewrite_playlist
+
+    text = "\n".join([
+        "#EXTM3U",
+        '#EXT-X-KEY:METHOD=AES-128,URI="key.key"',
+        "#EXTINF:10.0,",
+        "seg_000.ts",
+        "https://cache-rfn.libria.fun/x/abs_00001.ts?token=1",
+        "#EXT-X-ENDLIST",
+    ])
+    out = _rewrite_playlist(
+        _FakeRequest(), text, "https://cache-rfn.libria.fun/x/pl.m3u8?q=2",
+        direct_host="cache.libria.fun",
+    )
+    lines = [l for l in out.splitlines() if l and not l.startswith("#")]
+    assert lines == [
+        # относительный сегмент стал абсолютным на зеркале с CORS
+        "https://cache.libria.fun/x/seg_000.ts",
+        # абсолютный — хост подменён, query сохранён
+        "https://cache.libria.fun/x/abs_00001.ts?token=1",
+    ]
+    # ключ — через прокси в обоих режимах (крошечный, зато гарантированно)
+    key = [l for l in out.splitlines() if l.startswith("#EXT-X-KEY")][0]
+    assert "url=https%3A%2F%2Fcache-rfn.libria.fun%2Fx%2Fkey.key" in key
+
+
+class _OriginRequest(_FakeRequest):
+    """Запрос с Origin браузера (для _m3u8_for_browser)."""
+
+    def __init__(self, origin):
+        self.headers = {"origin": origin} if origin else {}
+
+
+def _stub_direct_ok(monkeypatch, verdicts):
+    """Подменяет _direct_ok вердиктами по хосту: {host: ok}."""
+    from app.modules import players
+
+    async def fake(url, origin):
+        from urllib.parse import urlparse
+        return verdicts.get(urlparse(url).hostname or "", False)
+
+    monkeypatch.setattr(players, "_direct_ok", fake)
+
+
+def test_m3u8_for_browser_direct(monkeypatch):
+    """CDN пускает Origin — отдаём прямую ссылку: видео мимо сервера."""
+    import asyncio
+    from app.modules import players
+    _stub_direct_ok(monkeypatch, {"cache.libria.fun": True})
+    url = asyncio.run(players._m3u8_for_browser(
+        _OriginRequest("https://kuvion.github.io"),
+        "https://cache.libria.fun/x/pl.m3u8?q=1"))
+    assert url == "https://cache.libria.fun/x/pl.m3u8?q=1"
+
+
+def test_m3u8_for_browser_twin(monkeypatch):
+    """Зеркало закрыло Origin, но близнец с CORS пускает — прямая ссылка
+    на близнеца (те же пути), видео мимо сервера."""
+    import asyncio
+    from app.modules import players
+    _stub_direct_ok(monkeypatch, {"cache.libria.fun": True})
+    url = asyncio.run(players._m3u8_for_browser(
+        _OriginRequest("https://kuvion.github.io"),
+        "https://cache-rfn.libria.fun/x/pl.m3u8?q=1"))
+    assert url == "https://cache.libria.fun/x/pl.m3u8?q=1"
+
+
+def test_m3u8_for_browser_proxy_fallback(monkeypatch):
+    """Ни зеркало, ни близнец не пускают — плейлист через наш прокси."""
+    import asyncio
+    from app.modules import players
+    _stub_direct_ok(monkeypatch, {})
+    url = asyncio.run(players._m3u8_for_browser(
+        _OriginRequest("https://kuvion.github.io"),
+        "https://cache-rfn.libria.fun/x/pl.m3u8?q=1"))
+    assert url.startswith("http://test/api/v1/players/hls.m3u8?url=")
+    assert "cache-rfn.libria.fun" in unquote(url)
+
+
+def test_m3u8_for_browser_no_origin():
+    """Без Origin (curl, сервер-сервер) — всегда прокси: прямую ссылку
+    браузер без CORS всё равно не прочитает."""
+    import asyncio
+    from app.modules import players
+    url = asyncio.run(players._m3u8_for_browser(
+        _OriginRequest(None), "https://cache.libria.fun/x/pl.m3u8"))
+    assert url.startswith("http://test/api/v1/players/hls.m3u8?url=")
 
 
 # ---------- Kodik: расшифровка публичного токена ----------
