@@ -148,6 +148,92 @@ async def _lower_word_sim_threshold(db) -> None:
     )
 
 
+def _fuzzy_scan_ids(rows: list, nq: str, cap: int) -> list[tuple[int, int]]:
+    """Python-фолбэк нечёткого поиска: [(score, id)], лучший — первый.
+
+    pg_trgm на C-локали (portable PostgreSQL с --locale=C) не извлекает
+    триграммы из кириллицы — similarity/word_similarity всегда 0, и SQL-фаза
+    нечёткого поиска молча не находит опечатки (на «правильных» локалях
+    всё работает, поэтому тесты в песочнице зелёные). Делаем как старый
+    каталог: скорим все названия score_name'ом — точное/префикс/подстрока,
+    иначе допуск на опечатки через partial_ratio («сверхестественное»
+    без ъ находит «сверхъестественное»).
+
+    rows — [(id, (название, …))], альтернативные названия уже развёрнуты.
+    Быстрый префильтр по общим символам отсекает заведомо чужое, не
+    вычисляя difflib-похожесть для каждого названия.
+    """
+    if len(nq) < 2:
+        return []
+    nq_chars = set(nq)
+    floor = max(2.0, len(nq_chars) * 0.6)
+    out: list[tuple[int, int]] = []
+    for tid, names in rows:
+        best = 0
+        for name in names:
+            if not name:
+                continue
+            nn = normalize_title(name)
+            if not nn or len(nq_chars & set(nn)) < floor:
+                continue  # меньше 60% символов запроса — заведомо не то
+            s = score_name(nq, nn)
+            if s > best:
+                best = s
+            if best >= 100:
+                break
+        if best > 0:
+            out.append((best, tid))
+    out.sort(key=lambda p: (-p[0], p[1]))
+    return out[:cap]
+
+
+async def _fuzzy_titles_python(db, nq: str, cap: int = 40) -> list[Title]:
+    """Кандидаты-тайтлы для нечёткого поиска без pg_trgm (C-локаль БД)."""
+    rows = await db.execute(
+        select(Title.id, Title.name_ru, Title.name_orig, Title.alt_names)
+    )
+    flat = [(tid, (nr, no, *(alt or []))) for tid, nr, no, alt in rows.all()]
+    scored = _fuzzy_scan_ids(flat, nq, cap)
+    if not scored:
+        return []
+    by_id = {
+        t.id: t for t in await db.scalars(
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.countries))
+            .where(Title.id.in_([tid for _, tid in scored]))
+        )
+    }
+    return [by_id[tid] for _, tid in scored if tid in by_id]
+
+
+async def _fuzzy_manga_python(db, nq: str, cap: int) -> list[MangaTitle]:
+    """Кандидаты-манга для нечёткого поиска без pg_trgm (C-локаль БД)."""
+    rows = await db.execute(select(MangaTitle.id, MangaTitle.name_ru, MangaTitle.name_orig))
+    scored = _fuzzy_scan_ids([(mid, (nr, no)) for mid, nr, no in rows.all()], nq, cap)
+    if not scored:
+        return []
+    by_id = {
+        m.id: m for m in await db.scalars(
+            select(MangaTitle).where(MangaTitle.id.in_([mid for _, mid in scored]))
+        )
+    }
+    return [by_id[mid] for _, mid in scored if mid in by_id]
+
+
+async def _fuzzy_persons_python(db, nq: str, cap: int) -> list[Person]:
+    """Кандидаты-персоны для нечёткого поиска без pg_trgm (C-локаль БД)."""
+    rows = await db.execute(select(Person.id, Person.name_ru, Person.name_orig))
+    scored = _fuzzy_scan_ids([(pid, (nr, no)) for pid, nr, no in rows.all()], nq, cap)
+    if not scored:
+        return []
+    by_id = {
+        p.id: p for p in await db.scalars(
+            select(Person).where(Person.id.in_([pid for _, pid in scored]))
+        )
+    }
+    return [by_id[pid] for _, pid in scored if pid in by_id]
+
+
 async def _match_genre_ids(db, wanted_lower: list[str]) -> list[int]:
     """id жанров, чьё имя/слаг совпадает с одним из wanted (в нижнем регистре).
 
@@ -533,6 +619,16 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
         except Exception:  # noqa: BLE001 — нет pg_trgm: остаёмся без нечёткого поиска
             title_rows = []
 
+    # фолбэк без pg_trgm: на C-локали (portable PostgreSQL с --locale=C)
+    # pg_trgm не извлекает триграммы из кириллицы — word_similarity всегда 0
+    # и SQL-фаза молча не находит опечатки. Скорим все названия в Python,
+    # как делал старый каталог (score_name + partial_ratio).
+    if not title_rows and len(nq) >= 2:
+        try:
+            title_rows = _ranked(await _fuzzy_titles_python(db, nq), ext_ids)
+        except Exception:  # noqa: BLE001
+            title_rows = []
+
     # нечёткий поиск нашёл, а LIKE-подстрока нет → считаем по факту,
     # чтобы count не спорил с items (фронт рисует «Показать все N»)
     total_titles = total_titles or len(title_rows)
@@ -556,6 +652,11 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
                 ))
             except Exception:  # noqa: BLE001 — нет pg_trgm
                 p_rows = []
+    if not p_rows and len(nq) >= 2:
+        try:
+            p_rows = await _fuzzy_persons_python(db, nq, 20 if full else 2)
+        except Exception:  # noqa: BLE001
+            p_rows = []
     p_total = p_total or len(p_rows)
 
     # ---- манга (манга/манхва/маньхуа) ----
@@ -577,6 +678,11 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
                 ))
             except Exception:  # noqa: BLE001 — нет pg_trgm
                 m_rows = []
+    if not m_rows and len(nq) >= 2:
+        try:
+            m_rows = await _fuzzy_manga_python(db, nq, 20 if full else 3)
+        except Exception:  # noqa: BLE001
+            m_rows = []
     m_total = m_total or len(m_rows)
 
     # ---- подборки (публичные + свои, если авторизован) ----
