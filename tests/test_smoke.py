@@ -32,7 +32,8 @@ async def seed_demo() -> None:
         t = Title(
             slug="kp:77044", kind="anime", name_ru="Атака титанов",
             name_orig="Shingeki no Kyojin", year=2013, release_status="done",
-            rating=9.0, popularity=90, poster_url="https://example.com/poster.jpg",
+            rating=9.0, popularity=90, vote_count=90000,
+            poster_url="https://example.com/poster.jpg",
             description="Человечество сражается за выживание за стенами.",
             franchise_id=fr.id, season_number=1, timeline_kind="Сезон 1", timeline_position=1,
             extra={"ratings": {"primary": 9.0, "shikimori": 9.0, "kp": 7.7}},
@@ -65,7 +66,8 @@ async def seed_demo() -> None:
         jjk = Title(
             slug="kp:1381125", kind="anime", name_ru="Магическая битва",
             name_orig="Jujutsu Kaisen", year=2020, release_status="done",
-            rating=8.2, popularity=70, poster_url="https://example.com/jjk.jpg",
+            rating=8.2, popularity=70, vote_count=35000,
+            poster_url="https://example.com/jjk.jpg",
             description="Школьник проглатывает палец Сукуны.",
         )
         db.add(jjk)
@@ -77,7 +79,8 @@ async def seed_demo() -> None:
         film = Title(
             slug="kp:258687", kind="film", name_ru="Интерстеллар",
             name_orig="Interstellar", year=2014, release_status="done",
-            rating=8.6, popularity=60, poster_url="https://example.com/interstellar.jpg",
+            rating=8.6, popularity=60, vote_count=42000,
+            poster_url="https://example.com/interstellar.jpg",
             description="Через червоточину — за новым домом.",
         )
         db.add(film)
@@ -148,21 +151,17 @@ async def run() -> None:
 
             # плееры
             r = await client.get("/api/v1/players/sources")
+            # kinobox — агрегатор, в реестре одиночных плееров его нет (32c1c62)
             assert [s["id"] for s in r.json()["items"]][:4] == [
-                "alloha", "kodik", "kinobox", "anilibria"], r.text
+                "alloha", "kodik", "anilibria", "veoveo"], r.text
             r = await client.get(f"/api/v1/titles/{tid}/players", headers=auth)
             srcs = {s["id"]: s for s in r.json()["items"]}
             assert "kodik" in srcs and "anilibria" in srcs, srcs
             assert "AniDUB" in srcs["kodik"]["voices"], srcs
 
-            # kinobox — виртуальный источник по ID Кинопоиска (как в старой версии)
-            assert "kinobox" in srcs, srcs
-            assert srcs["kinobox"]["kind"] == "kinobox", srcs["kinobox"]
-            r = await client.post("/api/v1/players/resolve", headers=auth, json={
-                "title_id": tid, "source": "kinobox"})
-            assert r.status_code == 200, r.text
-            kb = r.json()
-            assert kb["kind"] == "kinobox" and kb["kinopoisk_id"] == "77044", kb
+            # Kinobox — агрегатор: его встроенные плееры и resolve по ним
+            # приходят по сети (fbphdplay.top), в офлайн-тесте их нет;
+            # офлайн-плееры (kodik iframe, anilibria HLS) — ниже
 
             # resolve: anilibria HLS
             r = await client.post("/api/v1/players/resolve", headers=auth, json={
@@ -221,6 +220,10 @@ async def run() -> None:
             home = r.json()
             assert home["status"]["watching"] == "Смотрю"
             assert home["titles"] and home["rows"]["trend"], home
+            # ряды как в старой версии: топы по типам тоже есть
+            assert home["rows"]["popular"][0]["title"] == "Интерстеллар", home["rows"]
+            assert home["rows"]["top"][0]["title"] == "Интерстеллар", home["rows"]
+            assert home["rows"]["anime"][0]["title"] == "Атака титанов", home["rows"]
             assert home["hero"] and home["hero"][0]["id"] == str(tid)
 
             # у авторизованного в home есть «продолжить просмотр»
