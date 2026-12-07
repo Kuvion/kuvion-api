@@ -24,8 +24,9 @@ AUTOEXPORT_HEADER = (
 )
 PLAYERS_LIVE_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда"
 PLAYERS_LIVE_V3_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v3)"
+PLAYERS_LIVE_V4_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v4)"
 
-TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v3) ----------
+TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v4) ----------
    В live-режиме плеер перестаёт быть демо-макетом:
    • список источников — GET /api/v1/titles/{id}/players (без входа);
    • ссылка на поток — POST /api/v1/players/resolve;
@@ -41,7 +42,17 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
    если источников нет ИЛИ API плееров недоступен — демо-макет
    плеера скрывается (is-live-empty), остаётся честная плашка.
    Источники добавляются динамически: в списке выбора — только
-   реально существующие (как в старой версии сайта). */
+   реально существующие (как в старой версии сайта).
+   v4 (фикс «Поток недоступен» у нашего плеера):
+   • Chrome отвечает «maybe» на canPlayType('…mpegurl'), но MPEG-TS
+     из HLS реально не играет — проверку canPlayType из условия
+     выбора hls.js убрали: на десктопе ВСЕГДА hls.js (MSE), нативно —
+     только там, где MSE нет (iOS Safari);
+   • hls.js грузится со СВОЕГО домена /assets/hls.min.js (не зависит
+     от блокировок jsdelivr/cdnjs), CDN — фолбэками;
+   • после onload проверяем, что глобал Hls правда появился (страница
+     блокировки CDN отдаёт 200 с HTML) — иначе пробуем следующий
+     источник. */
 (function(){
   if(KuvionData.mode!=='live')return;
   if(!TP||!TP.id)return;
@@ -49,7 +60,9 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
   var liveCss=document.createElement('style');
   liveCss.textContent=
     '.pl-live-iframe{position:absolute;inset:0;width:100%;height:100%;border:0;z-index:7;background:#000}'+
-    '.pl-live-video{position:absolute;inset:0;width:100%;height:100%;border:0;z-index:7;background:#000}'+
+    /* v4: z-index 4 — ПОД панелью (.pl-bar z-index:6) и топ-баром (5):
+       с z-index:7 видео перекрывало наши кнопки/полосу/громкость */
+    '.pl-live-video{position:absolute;inset:0;width:100%;height:100%;border:0;z-index:4;background:#000}'+
     '.player-stage.is-live-embed .pl-frame,.player-stage.is-live-hls .pl-frame{display:none}'+
     '.player-stage.is-live-embed .pl-embed,.player-stage.is-live-hls .pl-embed{display:none}'+
     /* нет источников — прячем демо-макет плеера, остаётся плашка */
@@ -94,13 +107,22 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
     stage.classList.add('is-embed','is-live-embed');
   }
 
+  /* грузим hls.js по цепочке источников; onload ≠ успех — страница
+     блокировки CDN может «загрузиться» без глобала Hls, проверяем */
   function liveLoadScript(srcs,ok){
     if(!srcs.length){toast('Не удалось загрузить HLS-плеер');return;}
     var url=srcs[0];
-    if(liveLoadedScripts[url]){ok&&ok();return;}
+    if(liveLoadedScripts[url]){
+      if(window.Hls){ok&&ok();return;}
+      liveLoadScript(srcs.slice(1),ok);return;
+    }
     var s=document.createElement('script');
     s.src=url;
-    s.onload=function(){liveLoadedScripts[url]=1;ok&&ok();};
+    s.onload=function(){
+      liveLoadedScripts[url]=1;
+      if(window.Hls){ok&&ok();return;}
+      liveLoadScript(srcs.slice(1),ok);
+    };
     s.onerror=function(){liveLoadScript(srcs.slice(1),ok);};
     document.head.appendChild(s);
   }
@@ -156,19 +178,27 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
         var q=v.play();if(q&&q.catch)q.catch(function(){});
       });
     };
-    if(/\.m3u8(\?|#|$)/i.test(url)&&!v.canPlayType('application/vnd.apple.mpegurl')){
+    if(/\.m3u8(\?|#|$)/i.test(url)){
+      /* v4: canPlayType врёт («maybe», а MPEG-TS не играет) — поэтому
+         на десктопе ВСЕГДА hls.js; нативно — только браузеры без MSE */
       liveLoadScript([
+        '/assets/hls.min.js',
         'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js',
         'https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.20/hls.min.js'
       ],function(){
-        if(!window.Hls||!window.Hls.isSupported()){v.src=url;tryPlay();return;}
-        liveHlsInst=new window.Hls({enableWorker:true});
-        liveHlsInst.loadSource(url);
-        liveHlsInst.attachMedia(v);
-        liveHlsInst.on(window.Hls.Events.MANIFEST_PARSED,tryPlay);
-        liveHlsInst.on(window.Hls.Events.ERROR,function(_,d){
-          if(d&&d.fatal)toast('Поток оборвался — попробуйте другой источник');
-        });
+        if(window.Hls&&window.Hls.isSupported()){
+          liveHlsInst=new window.Hls({enableWorker:true});
+          liveHlsInst.loadSource(url);
+          liveHlsInst.attachMedia(v);
+          liveHlsInst.on(window.Hls.Events.MANIFEST_PARSED,tryPlay);
+          liveHlsInst.on(window.Hls.Events.ERROR,function(_,d){
+            if(d&&d.fatal)toast('Поток оборвался — попробуйте другой источник');
+          });
+        }else if(v.canPlayType('application/vnd.apple.mpegurl')){
+          v.src=url;tryPlay();   /* iOS Safari: MSE нет, HLS умеет сам */
+        }else{
+          toast('Браузер не поддерживает HLS');
+        }
       });
     }else{
       v.src=url;
@@ -243,6 +273,11 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
       return;
     }
     stage.classList.remove('is-live-empty');
+    /* v4: демо-бут ставит is-embed (src по умолчанию alloha — не native),
+       и никто его не снимал — панель нашего плеера оставалась скрытой
+       (.is-embed .pl-bar{display:none}). Для iframe источников is-embed
+       вернёт liveEmbedIframe/liveKinobox, для hls он не нужен. */
+    stage.classList.remove('is-embed');
     var src=null;
     for(var i=0;i<liveItems.length;i++)if(liveItems[i].id===VW.src){src=liveItems[i];break;}
     if(!src)src=liveItems[0];
@@ -598,13 +633,13 @@ CATALOG_POSTERCARD_NEW = '''function posterCard(t){
 CATALOG_FIXES = [
     (
         '''/* жанры для панели: по частоте среди тайтлов */
-const GENRES=(()=>{
+const GENRES=()=>{
   const f={};
   Object.values(TITLES).forEach(t=>t.genres.forEach(g=>f[g]=(f[g]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
 })();
 /* страны производства для панели: по частоте среди тайтлов */
-const COUNTRIES=(()=>{
+const COUNTRIES=()=>{
   const f={};
   Object.values(TITLES).forEach(t=>t.country.forEach(c=>f[c]=(f[c]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
@@ -612,13 +647,13 @@ const COUNTRIES=(()=>{
         '''/* KVUION-LIVE-DEF: бэкендные карточки могут прийти без страны
    (тайтл без стран в базе) — без || [] цикл падал на TypeError
    и уводил с собой всю страницу каталога */
-const GENRES=(()=>{
+const GENRES=()=>{
   const f={};
   Object.values(TITLES).forEach(t=>(t.genres||[]).forEach(g=>f[g]=(f[g]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
 })();
 /* страны производства для панели: по частоте среди тайтлов */
-const COUNTRIES=(()=>{
+const COUNTRIES=()=>{
   const f={};
   Object.values(TITLES).forEach(t=>(t.country||[]).forEach(c=>f[c]=(f[c]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
@@ -675,8 +710,8 @@ def repatch_v21(root: Path, rel: str) -> bool:
 
     if rel == "title/index.html":
         ok = True
-        if PLAYERS_LIVE_V3_MARKER in text:
-            pass  # блок плееров уже v3 — идемпотентно
+        if PLAYERS_LIVE_V4_MARKER in text:
+            pass  # блок плееров уже v4 — идемпотентно
         elif PLAYERS_BLOCK_RE.search(text):
             # блок есть (любая версия) — заменяем целиком по границам
             text = PLAYERS_BLOCK_RE.sub(lambda _: TITLE_PLAYERS_LIVE, text, count=1)
