@@ -813,7 +813,7 @@ async def schedule_anilibria(db: DbDep):
     items[i] — поля релиза (title, poster, year, genres, episode,
     next_episode, publish_time, …) + matchedId (наш titles.id, если релиз
     склеен с каталогом по shikimori/anilibria ID) + card (карточка каталога
-    или заглушка с id «anilibria:<id>"). Кэш — anilibria_cache_ttl_min.
+    или заглушка с id «anilibria:<id>»). Кэш — anilibria_cache_ttl_min.
     """
     from app.services.schedule import anilibria_week_cached
 
