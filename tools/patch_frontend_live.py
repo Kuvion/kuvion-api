@@ -17,6 +17,8 @@
   3. Переводит страницы на асинхронный boot (см. архитектуру ниже).
   4. Демо-навигация dataset.id==='aot' → /title/?id=<id>;
      hero страницы тайтла заполняется из TP; расписание — из KUV.grid.
+  5. assets/hls.min.js — hls.js для собственного плеера (блок v4):
+     скачивает с CDN, если файла нет (см. ensure_hls_asset).
 
 Переводит страницы с синхронного чтения демо-базы (KuvionData.page(...)) на
 асинхронный boot: KuvionData.part()/start() — данные приходят с бэкенда
@@ -220,7 +222,48 @@ def patch_data_layer() -> bool:
     else:
         # не трогаем существующий: там может быть адрес туннеля от лаунчера
         print("OK api-url.json уже существует — не трогаем")
+    ensure_hls_asset()
     return True
+
+
+# hls.js для СОБСТВЕННОГО плеера сайта (Anilibria, блок плееров v4):
+# грузится со своего домена /assets/hls.min.js — CDN (jsdelivr/cdnjs)
+# остаются фолбэками. Патчер только СКАЧИВАЕТ файл, если его нет;
+# коммитит его тот, кто запускает патчер (workflow — git add -A).
+HLS_ASSET = "assets/hls.min.js"
+HLS_SOURCES = (
+    "https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js",
+    "https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.20/hls.min.js",
+)
+
+
+def ensure_hls_asset() -> None:
+    """Скачать hls.min.js в assets/, если файла нет (best-effort).
+
+    На GitHub-раннере (workflow apply-live-patch) CDN доступен — файл
+    попадёт в коммит бота. Локально без доступа к CDN (РФ без VPN)
+    — не страшно: плеер грузит hls.js с CDN-фолбэков, просто не с
+    своего домена. Существующий файл не трогаем.
+    """
+    import urllib.request
+
+    path = ROOT / HLS_ASSET
+    if path.exists() and path.stat().st_size > 100_000:
+        print(f"OK {HLS_ASSET}: уже на месте ({path.stat().st_size} байт)")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for url in HLS_SOURCES:
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                data = r.read()
+            if len(data) < 100_000 or b"Hls" not in data[-5000:]:
+                raise ValueError("подозрительно маленький/не тот файл")
+            path.write_bytes(data)
+            print(f"OK {HLS_ASSET}: скачан {len(data)} байт ({url.split('/')[2]})")
+            return
+        except Exception as ex:  # noqa: BLE001 — пробуем следующий источник
+            print(f"-- {HLS_ASSET}: {url.split('/')[2]} недоступен ({ex})")
+    print(f"!! {HLS_ASSET}: не скачан — плеер будет грузить hls.js с CDN-фолбэков")
 
 
 def patch_page(rel: str, entries: list, spaces: list) -> bool:
