@@ -600,12 +600,31 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     ext_ids: set[int] = set()
     if ext_conds:
         ext_ids = set(await db.scalars(select(ExternalId.title_id).where(and_(*ext_conds))))
-    title_rows = _ranked(candidates, ext_ids)
 
-    # подстрочных совпадений нет → нечёткий поиск по триграммам (pg_trgm):
+    # Нечёткие кандидаты добавляем к LIKE-подстрочным ВСЕГДА, а не только
+    # при пустой выдаче. Иначе одна случайная точная подстрока глушит
+    # нечёткий поиск целиком: «сверхестественное» (без ъ) LIKE'ом находит
+    # «Сверх/Естественное» (там ъ нет в названии вообще), на этом
+    # останавливается — и настоящий «Сверхъестественное» не попадает
+    # в выдачу. Так делал и старый каталог: кандидаты по пересечению
+    # триграмм + общий скоринг (см. catalog_search_sync).
+    seen_ids = {t.id for t in candidates}
+
+    def _merge(rows: list[Title]) -> bool:
+        """Добавить кандидатов без дублей; True, если что-то новое есть."""
+        added = False
+        for t in rows:
+            if t.id not in seen_ids:
+                seen_ids.add(t.id)
+                candidates.append(t)
+                added = True
+        return added
+
+    # нечёткий поиск по триграммам (pg_trgm):
     # сначала word_similarity (опечатка в одном названии), добором — %
     fuzzy_cond = _trgm_fuzzy(db, Title.search_blob, nq) if nq else None
-    if not title_rows and fuzzy_cond is not None:
+    trgm_added = False
+    if fuzzy_cond is not None:
         try:
             await _lower_word_sim_threshold(db)
             fuzzy = list(await db.scalars(
@@ -615,23 +634,27 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
                 .order_by(desc(Title.vote_count), desc(Title.popularity))
                 .limit(SEARCH_CANDIDATE_CAP)
             ))
-            title_rows = _ranked(fuzzy, ext_ids)
+            trgm_added = _merge(fuzzy)
         except Exception:  # noqa: BLE001 — нет pg_trgm: остаёмся без нечёткого поиска
-            title_rows = []
+            pass
 
     # фолбэк без pg_trgm: на C-локали (portable PostgreSQL с --locale=C)
-    # pg_trgm не извлекает триграммы из кириллицы — word_similarity всегда 0
+    # pg_trgm не извлекает триграммы из кириллицы — similarity всегда 0
     # и SQL-фаза молча не находит опечатки. Скорим все названия в Python,
-    # как делал старый каталог (score_name + partial_ratio).
-    if not title_rows and len(nq) >= 2:
+    # как делал старый каталог (score_name + partial_ratio). Запускаем,
+    # когда триграммы недоступны/ничего не добавили (не двойную работу).
+    if len(nq) >= 2 and not trgm_added:
         try:
-            title_rows = _ranked(await _fuzzy_titles_python(db, nq), ext_ids)
+            _merge(await _fuzzy_titles_python(db, nq, cap=SEARCH_CANDIDATE_CAP))
         except Exception:  # noqa: BLE001
-            title_rows = []
+            pass
 
-    # нечёткий поиск нашёл, а LIKE-подстрока нет → считаем по факту,
-    # чтобы count не спорил с items (фронт рисует «Показать все N»)
-    total_titles = total_titles or len(title_rows)
+    title_rows = _ranked(candidates, ext_ids)
+
+    # нечёткий поиск мог добавить больше, чем нашла LIKE-подстрока —
+    # берём фактический размер выдачи, чтобы count не спорил с items
+    # (фронт рисует «Показать все N»)
+    total_titles = max(total_titles, len(title_rows))
 
     start = (page - 1) * limit if full else 0
     page_titles = title_rows[start:start + limit]
@@ -640,24 +663,36 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     p_stmt = select(Person).where(Person.search_blob.like(like)).order_by(desc(Person.id))
     p_total = await db.scalar(select(func.count()).select_from(p_stmt.subquery()))
     p_rows = list(await db.scalars(p_stmt.limit(20 if full else 2)))
-    if not p_rows and nq:
+    seen_p = {p.id for p in p_rows}
+
+    def _merge_persons(rows: list[Person]) -> bool:
+        added = False
+        for p in rows:
+            if p.id not in seen_p:
+                seen_p.add(p.id)
+                p_rows.append(p)
+                added = True
+        return added
+
+    p_trgm_added = False
+    if nq:
         p_fuzzy = _trgm_fuzzy(db, Person.search_blob, nq)
         if p_fuzzy is not None:
             try:
                 await _lower_word_sim_threshold(db)
-                p_rows = list(await db.scalars(
+                p_trgm_added = _merge_persons(list(await db.scalars(
                     select(Person).where(p_fuzzy)
                     .order_by(desc(func.word_similarity(nq, Person.search_blob)), desc(Person.id))
                     .limit(20 if full else 2)
-                ))
+                )))
             except Exception:  # noqa: BLE001 — нет pg_trgm
-                p_rows = []
-    if not p_rows and len(nq) >= 2:
+                pass
+    if len(nq) >= 2 and not p_trgm_added:
         try:
-            p_rows = await _fuzzy_persons_python(db, nq, 20 if full else 2)
+            _merge_persons(await _fuzzy_persons_python(db, nq, 20 if full else 2))
         except Exception:  # noqa: BLE001
-            p_rows = []
-    p_total = p_total or len(p_rows)
+            pass
+    p_total = max(p_total, len(p_rows))
 
     # ---- манга (манга/манхва/маньхуа) ----
     m_stmt = select(MangaTitle).where(MangaTitle.search_blob.like(like)).order_by(
@@ -665,25 +700,37 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     )
     m_total = await db.scalar(select(func.count()).select_from(m_stmt.subquery()))
     m_rows = list(await db.scalars(m_stmt.limit(20 if full else 3)))
-    if not m_rows and nq:
+    seen_m = {m.id for m in m_rows}
+
+    def _merge_manga(rows: list[MangaTitle]) -> bool:
+        added = False
+        for m in rows:
+            if m.id not in seen_m:
+                seen_m.add(m.id)
+                m_rows.append(m)
+                added = True
+        return added
+
+    m_trgm_added = False
+    if nq:
         m_fuzzy = _trgm_fuzzy(db, MangaTitle.search_blob, nq)
         if m_fuzzy is not None:
             try:
                 await _lower_word_sim_threshold(db)
-                m_rows = list(await db.scalars(
+                m_trgm_added = _merge_manga(list(await db.scalars(
                     select(MangaTitle).where(m_fuzzy)
                     .order_by(desc(func.word_similarity(nq, MangaTitle.search_blob)),
                               desc(MangaTitle.popularity))
                     .limit(20 if full else 3)
-                ))
+                )))
             except Exception:  # noqa: BLE001 — нет pg_trgm
-                m_rows = []
-    if not m_rows and len(nq) >= 2:
+                pass
+    if len(nq) >= 2 and not m_trgm_added:
         try:
-            m_rows = await _fuzzy_manga_python(db, nq, 20 if full else 3)
+            _merge_manga(await _fuzzy_manga_python(db, nq, 20 if full else 3))
         except Exception:  # noqa: BLE001
-            m_rows = []
-    m_total = m_total or len(m_rows)
+            pass
+    m_total = max(m_total, len(m_rows))
 
     # ---- подборки (публичные + свои, если авторизован) ----
     c_conds = [Collection.is_public.is_(True)]
@@ -741,7 +788,7 @@ async def schedule_anilibria(db: DbDep):
     items[i] — поля релиза (title, poster, year, genres, episode,
     next_episode, publish_time, …) + matchedId (наш titles.id, если релиз
     склеен с каталогом по shikimori/anilibria ID) + card (карточка каталога
-    или заглушка с id «anilibria:<id>»). Кэш — anilibria_cache_ttl_min.
+    или заглушка с id «anilibria:<id>"). Кэш — anilibria_cache_ttl_min.
     """
     from app.services.schedule import anilibria_week_cached
 

@@ -11,7 +11,13 @@ Collaps, ...). Каждый из них попадает в список выб�
 Kinobox, заменяет одноимённую строку из title_players — ссылки
 агрегатора токенизированы и всегда свежие.
 """
-from fastapi import APIRouter
+import re
+import time
+from urllib.parse import quote, urljoin, urlparse
+
+import httpx
+from fastapi import APIRouter, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -103,9 +109,217 @@ def get_player_provider(name: str):
 
 
 async def close_providers() -> None:
+    global _hls_client
     for p in _providers.values():
         await p.close()
     _providers.clear()
+    if _hls_client is not None:
+        await _hls_client.aclose()
+        _hls_client = None
+
+
+# ---------- HLS-прокси Anilibria ----------
+
+# CDN Anilibria разнобои зеркал: cache-rfn.libria.fun закрывает чужие Origin
+# (на запрос с заголовком Origin: https://kuvion.github.io отвечает 503),
+# а cache.libria.fun те же пути отдаёт с Access-Control-Allow-Origin.
+# Поэтому, когда зеркало дружит к чужому Origin, видео идёт НАПРЯМУЮ в
+# браузер (CDN → устройство), а через API — только крошечный .m3u8.
+# Это разгружает домашний сервер: он не гоняет через себя мегабайты видео.
+# Если зеркало с чужим Origin не дружит — автоматический фолбэк: плейлист
+# и сегменты через наш прокси (как img-proxy в старой версии).
+
+_HLS_HOSTS = ("libria.fun", "alibria.ru", "aniliberty.top")
+
+# Зеркало, закрывающее чужие Origin → зеркало-близнец с теми же путями,
+# но с CORS (Access-Control-Allow-Origin). Если близнец тоже закрыт —
+# работает обычный прокси-фолбэк.
+_HLS_DIRECT_TWIN = {"cache-rfn.libria.fun": "cache.libria.fun"}
+
+_hls_client: httpx.AsyncClient | None = None
+
+# Проверенный вердикт «браузер с этим Origin скачает с этого хоста напрямую»
+# → (момент проверки, ок ли). Кэш живёт 10 минут: одна дешёвая проба
+# bytes=0-255 на пару (хост, Origin), а не на каждый запрос.
+_direct_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+_DIRECT_TTL = 600.0
+
+
+def hls_http() -> httpx.AsyncClient:
+    """Клиент прокси. Без RateLimiter: сегменты идут со скоростью видео,
+    и это не API Anilibria, а её CDN."""
+    global _hls_client
+    if _hls_client is None or _hls_client.is_closed:
+        _hls_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(30.0, connect=10.0),
+            headers={"User-Agent": "Kuvion/0.1 (hls-proxy)"},
+            follow_redirects=True,
+        )
+    return _hls_client
+
+
+def _hls_host_allowed(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in _HLS_HOSTS)
+
+
+def _proxied(request: Request, abs_url: str) -> str:
+    """Ссылка через прокси: <api>/players/hls?url=<абсолютный URL>."""
+    return f"{request.url_for('hls_proxy')}?url={quote(abs_url, safe='')}"
+
+
+def _swap_host(url: str, new_host: str) -> str:
+    """Тот же URL на другом хосте (зеркала CDN хранят одни и те же пути)."""
+    return urlparse(url)._replace(netloc=new_host).geturl()
+
+
+async def _direct_ok(url: str, origin: str | None) -> bool:
+    """Сможет ли браузер (Origin) скачать url напрямую с CDN.
+
+    Проба — GET bytes=0-255 с заголовком Origin, как это сделает hls.js.
+    Нужен и Access-Control-Allow-Origin в ответе: без него hls.js не
+    прочитает тело. Результат кэшируется на пару (хост, Origin).
+    """
+    if not origin:
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    now = time.monotonic()
+    hit = _direct_cache.get((host, origin))
+    if hit is not None and now - hit[0] < _DIRECT_TTL:
+        return hit[1]
+    ok = False
+    try:
+        probe = hls_http().build_request(
+            "GET", url, headers={"Origin": origin, "Range": "bytes=0-255"})
+        r = await hls_http().send(probe)
+        ok = r.status_code in (200, 206) and \
+            bool(r.headers.get("access-control-allow-origin"))
+    except httpx.HTTPError:
+        ok = False
+    _direct_cache[(host, origin)] = (now, ok)
+    return ok
+
+
+async def _m3u8_for_browser(request: Request, m3u8: str) -> str:
+    """Ссылка на плейлист для браузера: напрямую с CDN, если этот Origin
+    пускают (или пускают на зеркало-близнеце) — тогда видео вообще не идёт
+    через наш сервер. Иначе — через прокси.
+    """
+    origin = request.headers.get("origin")
+    if origin:
+        if await _direct_ok(m3u8, origin):
+            return m3u8
+        twin = _HLS_DIRECT_TWIN.get((urlparse(m3u8).hostname or "").lower())
+        if twin and await _direct_ok(_swap_host(m3u8, twin), origin):
+            return _swap_host(m3u8, twin)
+    return f"{request.url_for('hls_proxy_m3u8')}?url={quote(m3u8, safe='')}"
+
+
+# URI="…" у ключей/карт/альтернативных дорожек (#EXT-X-KEY, #EXT-X-MAP, …)
+_URI_ATTR_RE = re.compile(r'(#EXT-[A-Z0-9-]+:.*?URI)="([^"]+)"')
+
+
+def _rewrite_playlist(request: Request, text: str, playlist_url: str,
+                      direct_host: str | None = None) -> str:
+    """Плейлист с переписанными ссылками; относительные — абсолютными.
+
+    direct_host=None — всё через наш прокси (зеркало CDN закрыло Origin).
+    direct_host="cache.libria.fun" — сегменты и вложенные плейлисты
+    НАПРЯМУЮ с CDN-зеркала с CORS (хост подменяется на direct_host),
+    видео не проходит через наш сервер. URI ключей/карт (#EXT-X-KEY, …)
+    в обоих режимах — через прокси: это байты, а не мегабайты, зато
+    гарантированно работает с любым Origin.
+    """
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            out.append(line)
+            continue
+        if s.startswith("#"):
+            m = _URI_ATTR_RE.match(s)
+            if m:
+                line = (f'{m.group(1)}="'
+                        f'{_proxied(request, urljoin(playlist_url, m.group(2).strip()))}"')
+            out.append(line)
+        elif direct_host:
+            abs_url = urljoin(playlist_url, s)
+            if (urlparse(abs_url).hostname or "").lower() != direct_host:
+                abs_url = _swap_host(abs_url, direct_host)
+            out.append(abs_url)
+        else:
+            out.append(_proxied(request, urljoin(playlist_url, s)))
+    return "\n".join(out) + "\n"
+
+
+async def _hls_proxy_response(request: Request, url: str) -> Response:
+    """Ответ прокси: плейлист — с переписанными ссылками, сегмент —
+    стримим как есть (Range проксируем, чтобы перемотка не качала лишнего)."""
+    if not _hls_host_allowed(url):
+        raise ApiError("forbidden", "Прокси разрешён только для потоков Anilibria", 403)
+    headers = {}
+    if request.headers.get("range"):
+        headers["Range"] = request.headers["range"]
+    try:
+        upstream = await hls_http().send(
+            hls_http().build_request("GET", url, headers=headers), stream=True
+        )
+    except httpx.HTTPError as ex:
+        raise ApiError("no_stream", f"CDN Anilibria не отвечает: {ex}", 502)
+
+    try:
+        ct = (upstream.headers.get("content-type") or "").lower()
+        is_playlist = "mpegurl" in ct or url.split("?")[0].endswith(".m3u8")
+        if upstream.status_code == 200 and is_playlist:
+            text = (await upstream.aread()).decode("utf-8", errors="replace")
+            await upstream.aclose()
+            # Могут ли сегменты идти напрямую в браузер (мимо нас)?
+            # Пробуем хост плейлиста, затем его зеркало-близнец с CORS.
+            direct_host = None
+            origin = request.headers.get("origin")
+            if origin:
+                first = next((l.strip() for l in text.splitlines()
+                              if l.strip() and not l.strip().startswith("#")), None)
+                if first:
+                    abs_first = urljoin(url, first)
+                    seg_host = (urlparse(abs_first).hostname or "").lower()
+                    if await _direct_ok(abs_first, origin):
+                        direct_host = seg_host
+                    else:
+                        twin = _HLS_DIRECT_TWIN.get(seg_host)
+                        if twin and await _direct_ok(
+                                _swap_host(abs_first, twin), origin):
+                            direct_host = twin
+            return Response(
+                content=_rewrite_playlist(request, text, url, direct_host),
+                media_type="application/vnd.apple.mpegurl",
+            )
+        if upstream.status_code >= 400:
+            body = await upstream.aread()
+            await upstream.aclose()
+            return Response(content=body, status_code=upstream.status_code,
+                            media_type=ct or "text/plain")
+
+        passthrough = {h: upstream.headers[h] for h in (
+            "content-range", "accept-ranges", "etag", "last-modified",
+            "cache-control") if h in upstream.headers}
+
+        async def _stream():
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    yield chunk
+            finally:
+                await upstream.aclose()
+
+        return StreamingResponse(_stream(), status_code=upstream.status_code,
+                                  media_type=ct or "video/mp2t",
+                                  headers=passthrough)
+    except httpx.HTTPError as ex:
+        await upstream.aclose()
+        raise ApiError("no_stream", f"CDN Anilibria: {ex}", 502)
 
 
 # ---------- реестр источников ----------
@@ -219,7 +433,7 @@ class ResolveIn(BaseModel):
 
 
 @router.post("/players/resolve")
-async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
+async def resolve(data: ResolveIn, request: Request, db: DbDep, user: OptionalUser):
     """Ссылка для конкретной серии/озвучки: {kind: iframe|hls, url}.
 
     Публичный эндпоинт (OptionalUser): просмотр без входа — как на
@@ -269,7 +483,13 @@ async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
 
     url = link.url
     # Anilibria: в url лежит alias/id релиза — получаем .m3u8 нужной серии
-    if link.kind == "hls" and ".m3u8" not in url:
+    # и отдаём браузеру прямую ссылку CDN, если его Origin пускают
+    # (видео не проходит через наш сервер). Иначе — наш прокси: CDN
+    # некоторых зеркал отвечает 503 на чужой Origin, и hls.js на домене
+    # фронта напрямую плейлист не скачает. Оба варианта заканчиваются
+    # на .m3u8 — по этому признаку фронт включает собственный плеер с
+    # hls.js (kind=hls).
+    if link.kind == "hls":
         provider = get_player_provider("anilibria")
         if provider is None:
             raise ApiError("no_stream", "Провайдер Anilibria недоступен", 503)
@@ -277,21 +497,53 @@ async def resolve(data: ResolveIn, db: DbDep, user: OptionalUser):
         quality = (data.quality or "hd").lower()
         if quality not in ("fhd", "hd", "sd"):
             quality = "hd"
-        m3u8 = await provider.hls_for_episode(url, episode, quality)
-        if not m3u8:
-            raise ApiError("not_found", f"Серия {episode} не найдена у Anilibria", 404)
-        url = m3u8
+        if ".m3u8" not in url:
+            m3u8 = await provider.hls_for_episode(url, episode, quality)
+            if not m3u8:
+                raise ApiError("not_found", f"Серия {episode} не найдена у Anilibria", 404)
+            url = m3u8
+        url = await _m3u8_for_browser(request, url)
 
     return {"kind": link.kind, "url": url,
             "quality": data.quality or None,
             "voice": link.translation.title if link.translation else None}
 
 
+@router.get("/players/hls")
+async def hls_proxy(request: Request, url: str, user: OptionalUser):
+    """Сегмент/плейлист CDN Anilibria через прокси (для hls.js)."""
+    return await _hls_proxy_response(request, url)
+
+
+@router.get("/players/hls.m3u8")
+async def hls_proxy_m3u8(request: Request, url: str, user: OptionalUser):
+    """То же, но путь заканчивается на .m3u8 — фронт по этому признаку
+    понимает, что ссылку надо играть в собственном плеере с hls.js."""
+    return await _hls_proxy_response(request, url)
+
+
+@router.get("/players/anilibria/stream.m3u8")
+async def anilibria_stream(request: Request, release: str, episode: int = 1,
+                           quality: str = "hd", user: OptionalUser = None):
+    """Плейлист серии Anilibria через прокси — точка входа для hls.js.
+    release — id или alias релиза (то, что хранится в title_players.url)."""
+    provider = get_player_provider("anilibria")
+    if provider is None:
+        raise ApiError("no_stream", "Провайдер Anilibria недоступен", 503)
+    if quality not in ("fhd", "hd", "sd"):
+        quality = "hd"
+    m3u8 = await provider.hls_for_episode(release, episode, quality)
+    if not m3u8:
+        raise ApiError("not_found", f"Серия {episode} не найдена", 404)
+    return await _hls_proxy_response(request, m3u8)
+
+
 @router.get("/players/anilibria/{release_id}/{episode}")
-async def anilibria_episode(release_id: str, episode: int, quality: str = "hd",
+async def anilibria_episode(request: Request, release_id: str, episode: int, quality: str = "hd",
                             user: OptionalUser = None, db: DbDep = None):
     """Прямой HLS (.m3u8) серии у Anilibria — для собственного плеера фронта.
-    release_id — id или alias релиза (то, что хранится в title_players.url)."""
+    release_id — id или alias релиза (то, что хранится в title_players.url).
+    Ссылка — прямая с CDN, если Origin пускают, иначе через прокси."""
     provider = get_player_provider("anilibria")
     if provider is None:
         raise ApiError("no_stream", "Провайдер Anilibria недоступен", 503)
@@ -300,7 +552,9 @@ async def anilibria_episode(release_id: str, episode: int, quality: str = "hd",
     m3u8 = await provider.hls_for_episode(release_id, episode, quality)
     if not m3u8:
         raise ApiError("not_found", f"Серия {episode} не найдена", 404)
-    return {"kind": "hls", "url": m3u8, "quality": quality}
+    return {"kind": "hls",
+            "url": await _m3u8_for_browser(request, m3u8),
+            "quality": quality}
 
 
 # ---------- прогресс просмотра ----------
