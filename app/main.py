@@ -22,6 +22,29 @@ from app.core.errors import ApiError, api_error_handler, unhandled_error_handler
 async def lifespan(_app: FastAPI):
     # v0.1: создаём таблицы при старте (после стабилизации схемы — Alembic)
     await create_all()
+
+    # Windows/Proactor: когда клиент (браузер, Cloudflare edge) резко рвёт
+    # соединение, asyncio-колбэк _call_connection_lost падает с
+    # ConnectionAbortedError [WinError 10053]/ConnectionResetError и лог
+    # заполняется трейсбеком. Это шум транспорта, а не ошибка приложения —
+    # глушим именно его, остальные исключения идут обычным обработчиком.
+    import sys
+
+    if sys.platform == "win32":
+        _loop = asyncio.get_running_loop()
+        _default_handler = _loop.get_exception_handler()
+
+        def _quiet_disconnects(loop, context):
+            exc = context.get("exception")
+            if isinstance(exc, (ConnectionAbortedError, ConnectionResetError)):
+                return  # разрыв соединения клиентом — не наша проблема
+            if _default_handler is not None:
+                _default_handler(loop, context)
+            else:
+                loop.default_exception_handler(context)
+
+        _loop.set_exception_handler(_quiet_disconnects)
+
     from app.modules.players import seed_player_sources
 
     await seed_player_sources()
