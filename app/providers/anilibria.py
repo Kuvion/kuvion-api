@@ -7,6 +7,8 @@
   • GET /anime/franchises/release/{id} — франшиза.
 Склейка с нашим каталогом: по shikimori_id релиза, alias, франшизе.
 """
+import time
+
 from app.core.config import get_settings
 from app.providers.base import Provider, RateLimiter
 
@@ -41,6 +43,11 @@ class AnilibriaProvider(Provider):
         self.base_url = cfg.anilibria_base.rstrip("/")
         super().__init__()
         self.limiter = RateLimiter(rps=1)
+        # Кэш релизов (10 минут): карта серий одного релиза нужна и
+        # списку плееров тайтла, и каждому resolve серии — без кэша
+        # лимитер 1 rps душит переключение серий.
+        self._release_cache: dict[str, tuple[float, dict]] = {}
+        self._release_ttl = 600.0
 
     @staticmethod
     def map_release(raw: dict) -> dict:
@@ -86,12 +93,21 @@ class AnilibriaProvider(Provider):
         return [self.map_release(r) for r in (rows or []) if isinstance(r, dict)]
 
     async def release(self, id_or_alias: str | int) -> dict:
+        """Релиз с кэшем (10 минут): episodes[] и hls_* нужны и списку
+        плееров тайтла, и resolve каждой серии."""
+        key = str(id_or_alias)
+        hit = self._release_cache.get(key)
+        now = time.monotonic()
+        if hit and now - hit[0] < self._release_ttl:
+            return hit[1]
         await self.limiter.wait()
         raw = await self.get(f"/anime/releases/{id_or_alias}")
-        return self.map_release(raw)
+        data = self.map_release(raw)
+        self._release_cache[key] = (now, data)
+        return data
 
     async def franchise(self, release_id: str | int) -> dict:
-        """Франшиза релиза: {id, name, releases: [{id, alias, names}]}."""
+        """Франшиза релиза: {id, name, releases: [{id, alias, names}]}"""
         await self.limiter.wait()
         return await self.get(f"/anime/franchises/release/{release_id}")
 
