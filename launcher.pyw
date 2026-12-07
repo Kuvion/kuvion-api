@@ -231,17 +231,37 @@ def server_python() -> Path:
         return VENV_PY
     return Path(sys.executable)
 
-def venv_ready() -> bool:
-    """Быстрая проверка: .venv есть и зависимости проекта на месте."""
+def venv_ready(log=None) -> bool:
+    """Быстрая проверка: .venv есть и ВСЕ зависимости бэкенда на месте.
+
+    Проверяем полный набор из requirements.txt (без PySide6 — он для
+    GUI, и без тестовых пакетов). Раньше проверялись только три модуля:
+    .venv без sqlalchemy считался «готовым», uvicorn мгновенно падал с
+    ModuleNotFoundError, защита от цикла падений глушала автоперезапуск
+    — выглядело как «сервер не запускается без start-kuvion.cmd».
+    Теперь несоответствие видно в логе и чинится pip install'ом здесь же.
+    """
     if not VENV_PY.exists():
         return False
     try:
         r = subprocess.run(
-            [str(VENV_PY), "-c", "import pydantic_settings, uvicorn, fastapi"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            [str(VENV_PY), "-c",
+             "import pydantic_settings, uvicorn, fastapi, sqlalchemy,"
+             " asyncpg, httpx, pyjwt, bcrypt"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=hidden_creationflags(),
+            timeout=60,
         )
+        if r.returncode != 0 and log:
+            tail = (r.stdout or b"").decode("utf-8", errors="replace").strip()[-300:]
+            if tail:
+                log("SETUP", f".venv не хватает зависимостей: {tail}")
         return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        if log:
+            log("ERROR", "Проверка .venv не уложилась в 60 секунд — "
+                "считаю окружение не готовым.")
+        return False
     except OSError:
         return False
 
@@ -265,8 +285,10 @@ def ensure_env_file(log) -> bool:
 
 
 def _pip_install(log) -> bool:
-    log("SETUP", "Ставлю зависимости в .venv (до 3 минут, один раз)...")
-    cmd = [str(VENV_PY), "-m", "pip", "install", "-q", "-r", str(REQUIREMENTS)]
+    log("SETUP", "Ставлю зависимости в .venv (до 3 минут, один раз; "
+        "прогресс — в логе)...")
+    # без -q: видно, какой пакет ставится и на чём pip упал
+    cmd = [str(VENV_PY), "-m", "pip", "install", "-r", str(REQUIREMENTS)]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -309,12 +331,18 @@ def ensure_venv(log) -> bool:
         return True
     if not VENV_PY.exists():
         log("SETUP", ".venv не найден — создаю (один раз)...")
-        r = subprocess.run(
-            [sys.executable, "-m", "venv", str(BASE_DIR / ".venv")],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
-            cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
-        )
+        try:
+            r = subprocess.run(
+                [sys.executable, "-m", "venv", str(BASE_DIR / ".venv")],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
+                timeout=600,
+            )
+        except subprocess.TimeoutExpired:
+            log("ERROR", "Создание .venv зависло (10 минут) — попробуй ещё "
+                "раз или создай вручную: python -m venv .venv")
+            return False
         if not VENV_PY.exists():
             tail = (r.stdout or "")[-400:].strip()
             log("ERROR", f"Не удалось создать .venv. {tail}")
@@ -335,13 +363,19 @@ def ensure_database(log) -> bool:
         log("ERROR", "local\\pgsql16 не найден. Подними БД по LOCAL_RUN.md "
             "или проверь DATABASE_URL в .env.")
         return False
-    r = subprocess.run(
-        [str(PG_CTL), "-D", str(PG_DATA), "-l", str(PG_SERVER_LOG),
-         "-t", "30", "-w", "start"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace",
-        cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
-    )
+    try:
+        r = subprocess.run(
+            [str(PG_CTL), "-D", str(PG_DATA), "-l", str(PG_SERVER_LOG),
+             "-t", "30", "-w", "start"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
+            timeout=90,
+        )
+    except subprocess.TimeoutExpired:
+        log("ERROR", "PostgreSQL не поднялся за 90 секунд — подробности "
+            f"в логе: {PG_SERVER_LOG}")
+        return False
     tail = ((r.stdout or "") or "").strip()[-400:]
     if tail:
         log("SETUP", tail)
@@ -802,7 +836,7 @@ class ProcessManager:
         if self._bootstrapping:
             self.log("LAUNCHER", "Подготовка (.venv / база) ещё идёт — подожди.")
             return
-        if not venv_ready() or check_db()[1] == "error":
+        if not venv_ready(self.log) or check_db()[1] == "error":
             self._bootstrapping = True
             self.log("LAUNCHER", "Готовлю окружение: .venv и база данных...")
             threading.Thread(
@@ -954,11 +988,13 @@ class ProcessManager:
         self._bootstrapping = True
         ok = False
         try:
+            self.log("LAUNCHER", "Шаг 1/2: окружение Python (.venv)…")
             try:
                 venv_ok = ensure_venv(self.log)
             except Exception as e:
                 venv_ok = False
                 self.log("ERROR", f"Подготовка .venv: {e}")
+            self.log("LAUNCHER", "Шаг 2/2: база данных…")
             try:
                 db_ok = ensure_database(self.log)
             except Exception as e:
@@ -973,6 +1009,7 @@ class ProcessManager:
         finally:
             self._bootstrapping = False
         if ok:
+            self.log("LAUNCHER", "Окружение готово — запускаю сервер…")
             self.start_server()
         else:
             self.signals.error.emit(
