@@ -240,6 +240,11 @@ def venv_ready(log=None) -> bool:
     ModuleNotFoundError, защита от цикла падений глушила автоперезапуск
     — выглядело как «сервер не запускается без start-kuvion.cmd».
     Теперь несоответствие видно в логе и чинится pip install'ом здесь же.
+
+    ВАЖНО: pip-пакет PyJWT ставится как модуль jwt — импортируем jwt
+    (раньше проверяли «import pyjwt», которого не существует, и .venv
+    вечно считался «неполным»: ложная установка зависимостей при каждом
+    запуске).
     """
     if not VENV_PY.exists():
         return False
@@ -247,7 +252,7 @@ def venv_ready(log=None) -> bool:
         r = subprocess.run(
             [str(VENV_PY), "-c",
              "import pydantic_settings, uvicorn, fastapi, sqlalchemy,"
-             " asyncpg, httpx, pyjwt, bcrypt"],
+             " asyncpg, httpx, jwt, bcrypt"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=hidden_creationflags(),
             timeout=60,
@@ -363,23 +368,47 @@ def ensure_database(log) -> bool:
             "или проверь DATABASE_URL в .env.")
         return False
     log("SETUP", f"Запускаю pg_ctl: {PG_CTL.name} -D local\\pgdata start (до 90 сек)...")
+    # ВАЖНО: pg_ctl запускаем БЕЗ пайпов. На Windows pg_ctl порождает
+    # postgres.exe, и тот наследует дескриптор пайпа. После выхода pg_ctl
+    # пайп не закрывается, и subprocess.run() вечно ждёт EOF внутри
+    # communicate(): таймаут срабатывает, но затем run() делает второй
+    # communicate() уже БЕЗ таймаута — поток подготовки зависал навсегда,
+    # и API так и не запускался (в логе — тишина после «Запускаю pg_ctl»).
+    # Поэтому вывод pg_ctl пишем в файл и ждём только завершения pg_ctl.
+    pgctl_out = PG_DATA / "pgctl-last-run.log"
+    rc = None
     try:
-        r = subprocess.run(
-            [str(PG_CTL), "-D", str(PG_DATA), "-l", str(PG_SERVER_LOG),
-             "-t", "30", "-w", "start"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
-            cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
-            timeout=90,  # без таймаута pg_ctl мог зависнуть навсегда и «подготовка» никогда не заканчивалась
-        )
-    except subprocess.TimeoutExpired:
-        log("ERROR", "pg_ctl завис на 90 сек — убиваю. Смотри local\\pgdata\\server.log "
-            "(частая причина — кириллица в пути к папке проекта).")
+        with open(pgctl_out, "w", encoding="utf-8", errors="replace") as out:
+            proc = subprocess.Popen(
+                [str(PG_CTL), "-D", str(PG_DATA), "-l", str(PG_SERVER_LOG),
+                 "-t", "30", "-w", "start"],
+                stdout=out, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True, cwd=str(BASE_DIR),
+                creationflags=hidden_creationflags(),
+            )
+            try:
+                rc = proc.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                log("ERROR", "pg_ctl завис на 90 сек — убиваю. Смотри "
+                    "local\\pgdata\\server.log (частая причина — кириллица "
+                    "в пути к папке проекта).")
+                return False
+    except OSError as e:
+        log("ERROR", f"Не удалось запустить pg_ctl: {e}")
         return False
-    tail = ((r.stdout or "") or "").strip()[-400:]
+    tail = ""
+    try:
+        tail = pgctl_out.read_text(
+            encoding="utf-8", errors="replace"
+        ).strip()[-400:]
+    except OSError:
+        pass
     if tail:
         log("SETUP", tail)
-    log("SETUP", f"pg_ctl завершился с кодом {r.returncode}.")
+    log("SETUP", f"pg_ctl завершился с кодом {rc}.")
     if not tcp_open(host, port, timeout=3):
         log("ERROR", f"PostgreSQL не поднялся. Лог: {PG_SERVER_LOG}")
         return False
@@ -565,7 +594,7 @@ def get_windows_autostart_command():
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            r"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
             0,
             winreg.KEY_READ,
         ) as key:
@@ -588,7 +617,7 @@ def enable_windows_autostart(enabled: bool) -> bool:
         AUTOSTART_ERROR = "winreg недоступен (не Windows)"
         return False
 
-    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    key_path = r"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 
     try:
         with winreg.OpenKey(
@@ -795,7 +824,7 @@ class ProcessManager:
         # Quick Tunnel обычно печатает:
         # https://xxxx.trycloudflare.com
         match = re.search(
-            r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com",
+            r"https://[a-zA-Z0-9.-]+\\.trycloudflare\\.com",
             text,
             re.IGNORECASE,
         )
@@ -2092,7 +2121,11 @@ class LogsWindow(QWidget):
         for line in self.manager.get_logs():
             self._insert_raw(line)
 
-        self.manager.signals.line.connect(self.add_line)
+        # Новые строки сюда НЕ подключаем: их уже пересылает
+        # MainWindow.on_log (signal → on_log → logs_window.add_line).
+        # Раньше здесь было второе подключение к signals.line — при
+        # открытом окне логов каждая строка попадала в него дважды
+        # (копия лога пользователя была «задвоена»).
 
     def _insert_raw(self, line):
         self.text.append(line)
