@@ -237,7 +237,7 @@ def venv_ready(log=None) -> bool:
     Проверяем полный набор из requirements.txt (без PySide6 — он для
     GUI, и без тестовых пакетов). Раньше проверялись только три модуля:
     .venv без sqlalchemy считался «готовым», uvicorn мгновенно падал с
-    ModuleNotFoundError, защита от цикла падений глушала автоперезапуск
+    ModuleNotFoundError, защита от цикла падений глушила автоперезапуск
     — выглядело как «сервер не запускается без start-kuvion.cmd».
     Теперь несоответствие видно в логе и чинится pip install'ом здесь же.
     """
@@ -289,25 +289,11 @@ def _pip_install(log) -> bool:
         "прогресс — в логе)...")
     # без -q: видно, какой пакет ставится и на чём pip упал
     cmd = [str(VENV_PY), "-m", "pip", "install", "-r", str(REQUIREMENTS)]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        text=True, encoding="utf-8", errors="replace",
-        cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
-    )
-    for line in proc.stdout or []:
-        line = line.strip()
-        if line:
-            log("SETUP", line[:200])
-    code = proc.wait()
-    if code != 0:
-        # pypi.org из РФ бывает недоступен — пробуем зеркало Яндекса
-        log("SETUP", "pip упал с кодом " + str(code) + ", пробую зеркало mirror.yandex.ru…")
-        mirror = cmd + ["-i", "https://mirror.yandex.ru/mirrors/pypi/simple",
-                        "--trusted-host", "mirror.yandex.ru"]
+
+    def _run_pip(pip_cmd: list) -> int:
+        """pip с таймаутом: вечное ожидание исключено."""
         proc = subprocess.Popen(
-            mirror,
+            pip_cmd,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace",
@@ -317,7 +303,21 @@ def _pip_install(log) -> bool:
             line = line.strip()
             if line:
                 log("SETUP", line[:200])
-        code = proc.wait()
+        try:
+            return proc.wait(timeout=900)  # 15 минут максимум
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            log("ERROR", "pip завис на 15 минут — остановлен (проблемы с сетью?).")
+            return -1
+
+    code = _run_pip(cmd)
+    if code != 0:
+        # pypi.org из РФ бывает недоступен — пробуем зеркало Яндекса
+        log("SETUP", "pip упал с кодом " + str(code) + ", пробую зеркало mirror.yandex.ru…")
+        mirror = cmd + ["-i", "https://mirror.yandex.ru/mirrors/pypi/simple",
+                        "--trusted-host", "mirror.yandex.ru"]
+        code = _run_pip(mirror)
         if code != 0:
             log("ERROR", f"pip install завершился с кодом {code}.")
             return False
@@ -340,8 +340,7 @@ def ensure_venv(log) -> bool:
                 timeout=600,
             )
         except subprocess.TimeoutExpired:
-            log("ERROR", "Создание .venv зависло (10 минут) — попробуй ещё "
-                "раз или создай вручную: python -m venv .venv")
+            log("ERROR", "Создание .venv зависло (10 мин) — остановлено.")
             return False
         if not VENV_PY.exists():
             tail = (r.stdout or "")[-400:].strip()
@@ -363,6 +362,7 @@ def ensure_database(log) -> bool:
         log("ERROR", "local\\pgsql16 не найден. Подними БД по LOCAL_RUN.md "
             "или проверь DATABASE_URL в .env.")
         return False
+    log("SETUP", f"Запускаю pg_ctl: {PG_CTL.name} -D local\\pgdata start (до 90 сек)...")
     try:
         r = subprocess.run(
             [str(PG_CTL), "-D", str(PG_DATA), "-l", str(PG_SERVER_LOG),
@@ -370,16 +370,17 @@ def ensure_database(log) -> bool:
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
             cwd=str(BASE_DIR), creationflags=hidden_creationflags(),
-            timeout=90,
+            timeout=90,  # без таймаута pg_ctl мог зависнуть навсегда и «подготовка» никогда не заканчивалась
         )
     except subprocess.TimeoutExpired:
-        log("ERROR", "PostgreSQL не поднялся за 90 секунд — подробности "
-            f"в логе: {PG_SERVER_LOG}")
+        log("ERROR", "pg_ctl завис на 90 сек — убиваю. Смотри local\\pgdata\\server.log "
+            "(частая причина — кириллица в пути к папке проекта).")
         return False
     tail = ((r.stdout or "") or "").strip()[-400:]
     if tail:
         log("SETUP", tail)
-    if not tcp_open(host, port):
+    log("SETUP", f"pg_ctl завершился с кодом {r.returncode}.")
+    if not tcp_open(host, port, timeout=3):
         log("ERROR", f"PostgreSQL не поднялся. Лог: {PG_SERVER_LOG}")
         return False
     log("SETUP", "PostgreSQL запущен (данные: local\\pgdata).")
@@ -984,32 +985,44 @@ class ProcessManager:
     # --------------------------------------------------------
 
     def _bootstrap_and_start(self):
-        """Фоновая подготовка .venv и базы, затем запуск сервера."""
+        """Фоновая подготовка .venv и базы, затем запуск сервера.
+
+        Всё тело обёрнуто: любое исключение в потоке пишется в лог и в
+        manager_crash.log — раньше поток умирал молча (.pyw без консоли,
+        stderr в никуда) и «подготовка» висела навсегда без единой строчки.
+        """
+        import traceback
+
         self._bootstrapping = True
         ok = False
         try:
-            self.log("LAUNCHER", "Шаг 1/2: окружение Python (.venv)…")
             try:
+                self.log("SETUP", "Шаг 1/2: проверяю .venv и зависимости...")
                 venv_ok = ensure_venv(self.log)
+                self.log("SETUP", f".venv: {'готов' if venv_ok else 'ОШИБКА'}.")
             except Exception as e:
                 venv_ok = False
-                self.log("ERROR", f"Подготовка .venv: {e}")
-            self.log("LAUNCHER", "Шаг 2/2: база данных…")
+                self.log("ERROR", f"Подготовка .venv: {e}\n{traceback.format_exc()}")
             try:
+                self.log("SETUP", "Шаг 2/2: проверяю базу данных...")
                 db_ok = ensure_database(self.log)
+                self.log("SETUP", f"База данных: {'готова' if db_ok else 'ОШИБКА'}.")
             except Exception as e:
                 db_ok = False
-                self.log("ERROR", f"Подготовка базы данных: {e}")
+                self.log("ERROR", f"Подготовка базы данных: {e}\n{traceback.format_exc()}")
             ok = venv_ok and db_ok
             if not venv_ok:
                 self.log("ERROR", "Без .venv сервер не запустить (нет зависимостей).")
             if not db_ok:
                 self.log("ERROR", "Без базы данных сервер не запускаем — "
                          "иначе он падал бы по кругу.")
+        except Exception:
+            crash_log(traceback.format_exc())
+            self.log("ERROR", "Подготовка окружения упала с исключением — "
+                     "подробности в manager_crash.log.")
         finally:
             self._bootstrapping = False
         if ok:
-            self.log("LAUNCHER", "Окружение готово — запускаю сервер…")
             self.start_server()
         else:
             self.signals.error.emit(
@@ -2243,6 +2256,31 @@ class KuvionServerApp:
 
 
 def main():
+    # .pyw запускается без консоли: stderr (и любые необработанные
+    # исключения в потоках) иначе теряются — пишем их в файл.
+    try:
+        stderr_path = BASE_DIR / "launcher-stderr.log"
+        stderr_path.write_text(
+            f"kuvion launcher stderr, запуск {time.strftime('%Y-%m-%d %H:%M:%S')}\n",
+            encoding="utf-8",
+        )
+        sys.stderr = stderr_path.open("a", encoding="utf-8", buffering=1)
+
+        import traceback
+
+        def _thread_excepthook(args):
+            text = traceback.format_exception(
+                args.exc_type, args.exc_value, args.exc_traceback
+            )
+            text = "".join(text)
+            sys.stderr.write(text)
+            sys.stderr.flush()
+            crash_log(text)
+
+        threading.excepthook = _thread_excepthook
+    except Exception:
+        pass
+
     app = KuvionServerApp()
     sys.exit(app.qt_app.exec())
 
