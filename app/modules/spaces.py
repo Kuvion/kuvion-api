@@ -20,25 +20,35 @@
 api.* на fetch этих эндпоинтов — правки страниц не нужны.
 """
 from datetime import datetime, timezone
+import asyncio
+import logging
 
 from fastapi import APIRouter
 from sqlalchemy import asc, desc, func, or_, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DbDep, OptionalUser
+from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.models.catalog import Franchise, Person, Role, ScheduleSlot, Season, Title
 from app.models.manga import MANGA_KIND_RU, MANGA_STATUS_RU, MangaStatus, MangaTitle
 from app.models.players import WatchProgress
 from app.models.social import STATUS_RU, Collection, ListStatus
 from app.modules.catalog import KIND_RU, _rating
+from app.services.cache import cache_get, cache_set
 from app.services.identity import resolve_title
+from app.services.schedule import anilibria_week_cached, schedule_task_from_item
+
+log = logging.getLogger("kuvion")
 
 router = APIRouter(prefix="/spaces", tags=["spaces"])
 
 STATUS = STATUS_RU  # {"watching": "Смотрю", ...} — как в демо-слое
 STATUS_FULL = dict(STATUS_RU, dropped="Бросил читать")
 MANGA_STATUS = MANGA_STATUS_RU
+
+# ключи дней недели в ответе сервиса расписания (mon..sun = Пн..Вс)
+_WEEK_KEYS_FOR_PAGE = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 SPACES = (
     "home", "catalog", "title", "manga", "person", "colls", "mylist",
@@ -154,7 +164,10 @@ async def _home_rows(db, base, voted, rated) -> dict[str, list[Title]]:
     }
 
 
-async def space_home(db, user) -> dict:
+async def _home_build(db) -> dict:
+    """Нейтральная сборка главной (без пользовательских данных) — то, что
+    кладём в кэш: ряды, hero, карточки без статусов. Механизм рядов —
+    _rebuild_home_cache старой версии (см. _home_rows выше)."""
     base = select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
     voted = func.coalesce(Title.vote_count, 0)
     rated = func.coalesce(Title.rating, 0)
@@ -165,42 +178,132 @@ async def space_home(db, user) -> dict:
         base.order_by(rated.desc(), Title.id).limit(13)))
     hero_cards = top[:5] if top else []
 
-    # «Продолжить просмотр» — только у авторизованных
-    cont: list[dict] = []
-    if user:
-        rows = await db.execute(
-            select(Title, WatchProgress)
-            .join(WatchProgress, WatchProgress.title_id == Title.id)
-            .options(selectinload(Title.genres), selectinload(Title.countries))
-            .where(WatchProgress.user_id == user.id)
-            .order_by(desc(WatchProgress.updated_at)).limit(6)
-        )
-        for t, prog in rows:
-            sub_parts = []
-            if prog.season:
-                sub_parts.append(f"{prog.season} сезон")
-            if prog.episode:
-                sub_parts.append(f"Серия {prog.episode}")
-            cont.append({
-                "t": space_card(t),
-                "sub": " · ".join(sub_parts) or (f"Фильм · {t.year}" if t.year else ""),
-                "pct": round(prog.position_pct, 3),
-                "left": "Продолжить",
-            })
-
     row_titles: list[Title] = []
     for items in rows_data.values():
         row_titles.extend(items)
-    ids = [t.id for t in row_titles + hero_cards]
-    statuses = await _user_statuses(db, user, ids)
-    rows = {key: [space_card(t, statuses.get(t.id)) for t in items]
-            for key, items in rows_data.items()}
     return {
         "status": STATUS,
-        "titles": _cards_dict(row_titles, statuses),
-        "hero": [space_card(t, statuses.get(t.id)) for t in hero_cards],
+        "titles": _cards_dict(row_titles + hero_cards),
+        "hero": [space_card(t) for t in hero_cards],
+        "cont": [],
+        "rows": {key: [space_card(t) for t in items] for key, items in rows_data.items()},
+    }
+
+
+# главная собирается редко (home_cache_ttl_min, по умолчанию сутки) и
+# раздаётся из сохранённого пула — как home_v5 в старой версии; замок не
+# даёт параллельных сборок (запрос пользователя + фоновое обновление)
+HOME_CACHE_KEY = "spaces_home_v1"
+_home_rebuild_lock = asyncio.Lock()
+
+
+async def _home_rebuild_locked() -> dict:
+    """Пересборка под замком + защита от падения фоновой задачи."""
+    from app.core.db import get_sessionmaker
+
+    async with _home_rebuild_lock:
+        try:
+            async with get_sessionmaker()() as db:
+                payload = await _home_build(db)
+                if payload["hero"] or any(payload["rows"].values()):
+                    await cache_set(db, HOME_CACHE_KEY, payload)
+                return payload
+        except Exception as ex:  # noqa: BLE001 — пересборка не должна ронять воркер
+            log.error("[home] пересборка упала: %s", ex)
+            return {}
+
+
+async def _spawn_home_rebuild() -> None:
+    """Пересборка в фоне, если никто уже не собирает."""
+    if not _home_rebuild_lock.locked():
+        asyncio.create_task(_home_rebuild_locked())
+
+
+async def warm_home_cache() -> None:
+    """Прогрев при старте: свежая — ничего не делаем, иначе пересборка."""
+    from app.core.db import get_sessionmaker
+
+    try:
+        async with get_sessionmaker()() as db:
+            cfg = get_settings()
+            fresh = await cache_get(db, HOME_CACHE_KEY, cfg.home_cache_ttl_min * 60)
+        if not fresh:
+            await _home_rebuild_locked()
+    except Exception as ex:  # noqa: BLE001 — прогрев не должен ронять старт
+        log.warning("[home] прогрев кэша не удался: %s", ex)
+
+
+async def _home_continue_watching(db, user) -> list[dict]:
+    """«Продолжить просмотр» — персональный ряд (в кэш не попадает)."""
+    cont: list[dict] = []
+    rows = await db.execute(
+        select(Title, WatchProgress)
+        .join(WatchProgress, WatchProgress.title_id == Title.id)
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .where(WatchProgress.user_id == user.id)
+        .order_by(desc(WatchProgress.updated_at)).limit(6)
+    )
+    for t, prog in rows:
+        sub_parts = []
+        if prog.season:
+            sub_parts.append(f"{prog.season} сезон")
+        if prog.episode:
+            sub_parts.append(f"Серия {prog.episode}")
+        cont.append({
+            "t": space_card(t),
+            "sub": " · ".join(sub_parts) or (f"Фильм · {t.year}" if t.year else ""),
+            "pct": round(prog.position_pct, 3),
+            "left": "Продолжить",
+        })
+    return cont
+
+
+async def space_home(db, user) -> dict:
+    """Главная из «сохранённого пула»: кэш в БД (таблица cache_entries),
+    раз в сутки пересобирается; протухший кэш отдаём сразу (stale-while-
+    revalidate), свежий тянем в фоне — как /api/home старой версии.
+
+    Персональное («Продолжить просмотр», статусы в карточках) накладывается
+    поверх кэша на каждый запрос — кэш общий на всех."""
+    cfg = get_settings()
+    ttl = cfg.home_cache_ttl_min * 60
+    stale = cfg.home_cache_stale_days * 86400
+
+    payload = await cache_get(db, HOME_CACHE_KEY, ttl)
+    if payload is None:
+        old = await cache_get(db, HOME_CACHE_KEY, stale)
+        if old is not None:
+            # протухла, но есть — отдаём старую, пересборка в фоне
+            await _spawn_home_rebuild()
+            payload = old
+        else:
+            # первый запуск — собираем сейчас и сохраняем
+            payload = await _home_rebuild_locked()
+    return await _home_for_user(db, user, payload)
+
+
+async def _home_for_user(db, user, payload: dict) -> dict:
+    """Нейтральный кэш + пользовательский слой: статусы карточек и
+    «Продолжить просмотр». Кэш не мутируем — карточки копируем."""
+    if payload is None:
+        payload = {}
+    if not user:
+        return payload
+
+    ids = [int(k) for k in (payload.get("titles") or {}).keys() if str(k).isdigit()]
+    statuses = await _user_statuses(db, user, ids)
+
+    def _ov(card: dict) -> dict:
+        st = statuses.get(int(card["id"])) if str(card["id"]).isdigit() else None
+        return {**card, "status": st} if st else card
+
+    cont = await _home_continue_watching(db, user)
+    return {
+        "status": STATUS,
+        "titles": {k: _ov(c) for k, c in (payload.get("titles") or {}).items()},
+        "hero": [_ov(c) for c in payload.get("hero") or []],
         "cont": cont,
-        "rows": rows,
+        "rows": {k: [_ov(c) for c in v] for k, v in (payload.get("rows") or {}).items()},
     }
 
 
@@ -482,23 +585,64 @@ async def space_mylist(db, user) -> dict:
 
 
 async def space_schedule(db) -> dict:
+    """Сетка недели: слоты каталога + расписание AniLiberty (как в старой
+    версии сайта). AniLiberty тянем через кэш (anilibria_cache_ttl_min,
+    по умолчанию 30 мин) — внешних запросов к странице почти нет.
+
+    wd в grid — 0=Пн..6=Вс: так индексирует страница расписания фронта
+    (WD_SHORT[i]); склейка с каталогом — по shikimori/anilibria ID, у
+    найденных строка открывает страницу тайтла (наша карточка), у остальных —
+    синтетическая карточка «anilibria:<id>».
+    """
+    cards: dict[str, dict] = {}
+    grid: dict[int, list[dict]] = {wd: [] for wd in range(7)}
+    day_names = {0: "Пн", 1: "Вт", 2: "Ср", 3: "Чт", 4: "Пт", 5: "Сб", 6: "Вс"}
+
+    # 1) локальные слоты (schedule_slots: weekday 1=Пн..7=Вс → 0..6)
     slots = await db.execute(
         select(ScheduleSlot, Title)
         .join(Title, Title.id == ScheduleSlot.title_id)
         .options(selectinload(Title.genres), selectinload(Title.countries))
         .order_by(asc(ScheduleSlot.weekday), asc(ScheduleSlot.time))
     )
-    titles, grid = [], {wd: [] for wd in range(1, 8)}
     for slot, t in slots:
-        titles.append(t)
-        grid[slot.weekday].append({
-            "t": space_card(t), "time": slot.time, "ep": slot.episode, "fin": slot.is_final,
+        card = space_card(t)
+        cards[str(t.id)] = card
+        grid[(slot.weekday - 1) % 7].append({
+            "t": card, "time": slot.time, "ep": slot.episode,
+            "fin": slot.is_final, "src": "local",
         })
-    day_names = {1: "Пн", 2: "Вт", 3: "Ср", 4: "Чт", 5: "Пт", 6: "Сб", 7: "Вс"}
+
+    # 2) неделя AniLiberty (кэш в БД; API лёг — отдаём только локальные слоты)
+    week = None
+    try:
+        week = await anilibria_week_cached(db)
+    except Exception as ex:  # noqa: BLE001 — расписание не должно 500-ить
+        log.warning("[schedule] AniLiberty недоступен: %s", ex)
+    if week:
+        for day in week.get("days") or []:
+            key = day.get("key")
+            if key not in _WEEK_KEYS_FOR_PAGE:
+                continue
+            wd = _WEEK_KEYS_FOR_PAGE.index(key)
+            for item in day.get("items") or []:
+                task = schedule_task_from_item(item)
+                if not task:
+                    continue
+                cid = str(task["t"]["id"])
+                if cid in cards:  # тайтл уже в сетке (слот каталога) — не дублируем
+                    continue
+                cards[cid] = task["t"]
+                grid[wd].append(task)
+
+    # по времени внутри дня, без времени — в конец (как schedOf на фронте)
+    for wd in grid:
+        grid[wd].sort(key=lambda it: (it.get("time") or "99:99", it.get("ep") or 0))
+
     return {
         "status": STATUS,
-        "titles": _cards_dict(titles),
-        "grid": [{"wd": wd, "day": day_names[wd], "items": grid[wd]} for wd in range(1, 8)],
+        "titles": cards,
+        "grid": [{"wd": wd, "day": day_names[wd], "items": grid[wd]} for wd in range(7)],
     }
 
 
