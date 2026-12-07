@@ -1,17 +1,19 @@
 """v2.1: живые плееры на странице тайтла + защита каталога.
 
-Сгенерировано scripts/build_patch_v21.py из файлов, проверенных в
-браузере: старые строки — remote main kuvion.github.io, новые —
-проверенная сборка. Применять через patch_frontend_live.py
-(repatch_v21 вызывается для каждой страницы, идемпотентно).
+Применять через patch_frontend_live.py (repatch_v21 вызывается для каждой
+страницы, идемпотентно).
 
-v2 (правило владельца: «заглушек плееров не должно быть»):
-  • блок плееров v1, уже вставленный в страницу, заменяется на v2
-    (точная замена строки; если байты не совпали — по границам блока);
-  • нет источников → демо-макет плеера скрывается (is-live-empty),
-    остаётся честная плашка «плееры не найдены»;
-  • ошибка/недоступность API плееров → тоже честная плашка,
-    а не молчаливый возврат к фейковому демо-плееру.
+v3 (правило владельца: «заглушек плееров не должно быть»):
+  • канонический блок — эволюционировавшая версия с живой страницы
+    (собственный плеер Anilibria через мост LIVE_VID: наши полоса/кнопки/
+    громкость/качество; kinobox.js-виджет по ID Кинопоиска; автопереход
+    к следующей серии) + улучшения v3: пустое состояние скрывает
+    демо-макет (is-live-empty), ошибка API плееров — честная плашка;
+  • блок в уже-пропатченной странице заменяется ЦЕЛИКОМ по границам
+    «маркер начала → следующий автоэкспорт-комментарий» (не по первому
+    `})();` — внутри блока есть вложенные IIFE, обрезали хвост);
+  • источники добавляются динамически: в списке выбора — только реально
+    существующие у тайтла (как в старой версии сайта).
 """
 import re
 from pathlib import Path
@@ -21,21 +23,25 @@ AUTOEXPORT_HEADER = (
     "   kuvion-search.js и kuvion-auth.js — экспортируем в window */"
 )
 PLAYERS_LIVE_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда"
-PLAYERS_LIVE_V2_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v2)"
+PLAYERS_LIVE_V3_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v3)"
 
-TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v2) ----------
+TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v3) ----------
    В live-режиме плеер перестаёт быть демо-макетом:
    • список источников — GET /api/v1/titles/{id}/players (без входа);
    • ссылка на поток — POST /api/v1/players/resolve;
-   • kind=iframe (Kodik и внешние) — настоящий <iframe> на сцене;
-   • kind=hls (Anilibria) — свой <video> + hls.js (нативные контролы);
+   • правило владельца: ВСЕ плееры — внешний iframe (kind=iframe),
+     и Kinobox (kind=kinobox — грузит kinobox.js и ищет по ID
+     Кинопоиска), и ТОЛЬКО Anilibria (kind=hls) играет в собственном
+     плеере сайта: <video> без браузерных контролов + hls.js,
+     управляют наши полоса/кнопки/громкость (мост LIVE_VID);
    • трейлер — если у тайтла есть tp.trailer (YouTube) — настоящий,
      если нет — кнопка «Трейлер» и фейковая миниатюра скрываются;
    • превью карточек берёт wideList с бэкенда (не wide2..4).
-   v2: заглушек не бывает — если источников нет ИЛИ API недоступен,
-   демо-макет плеера скрывается и остаётся честная плашка. Источники
-   добавляются динамически: в списке выбора — только реально
-   существующие (как в старой версии сайта). */
+   v3 (правило владельца: «заглушек плееров не должно быть»):
+   если источников нет ИЛИ API плееров недоступен — демо-макет
+   плеера скрывается (is-live-empty), остаётся честная плашка.
+   Источники добавляются динамически: в списке выбора — только
+   реально существующие (как в старой версии сайта). */
 (function(){
   if(KuvionData.mode!=='live')return;
   if(!TP||!TP.id)return;
@@ -51,11 +57,12 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
   document.head.appendChild(liveCss);
 
   var liveItems=[];
-  var liveReady=false;      /* true, когда список источников получен (даже пустой) */
+  var liveReady=false;      /* true, когда список источников получен */
   var liveAutoplay=false;   /* автозапуск <video> — только после клика */
   var liveHasEps=false;
   var liveHlsInst=null;
   var liveLoadedScripts={};
+  var liveSeekPct=null;     /* восстановить позицию после смены качества */
 
   /* демо-версии — пока источники не получены, плеер работает как макет */
   var vwApplyDemo=vwApply,plStartDemo=plStart,nextEpisodeDemo=nextEpisode,
@@ -63,6 +70,8 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
       plLoadSwapDemo=plLoadSwap,pvFillDemo=pvFill;
 
   function liveClearStage(){
+    LIVE_VID=null;
+    liveSeekPct=null;
     var f=stage.querySelector('.pl-live-iframe');
     if(f)f.remove();
     var v=stage.querySelector('.pl-live-video');
@@ -96,19 +105,56 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
     document.head.appendChild(s);
   }
 
-  function livePlayVideo(url){
+  /* Anilibria (и прямые файлы): играем в СОБСТВЕННОМ плеере сайта —
+     <video> без браузерных контролов; наша панель (кнопка, полоса,
+     время, громкость, качество, фуллскрин) управляет им через LIVE_VID */
+  function liveNativeVideo(url){
     liveClearStage();
     var v=document.createElement('video');
     v.className='pl-live-video';
-    v.controls=true;
     v.playsInline=true;
     v.setAttribute('playsinline','');
+    v.preload='auto';
     stage.appendChild(v);
-    stage.classList.add('is-embed','is-live-hls');
+    /* is-embed НЕ добавляем: наша панель остаётся на сцене */
+    stage.classList.add('is-live-hls');
+    LIVE_VID=v;
+    /* звук — общий слайдер плеера; стартуем со звуком, если браузер
+       запретит автоплей — перезапустимся без звука (как YouTube) */
+    VOL.muted=false;
+    try{v.volume=VOL.level;v.muted=false;}catch(_){ }
+    volUI();
+    PL.dur=0;PL.t=0;plPaint();plSetPlaying(false);
+    v.addEventListener('loadedmetadata',function(){
+      if(isFinite(v.duration)&&v.duration>0){
+        PL.dur=v.duration;plPaint();
+        /* позиция после смены качества/источника */
+        if(liveSeekPct!=null){
+          try{v.currentTime=liveSeekPct*v.duration;}catch(_){ }
+          liveSeekPct=null;
+        }
+      }
+    });
+    v.addEventListener('timeupdate',function(){PL.t=v.currentTime||0;plPaint();});
+    v.addEventListener('play',function(){plSetPlaying(true);});
+    v.addEventListener('pause',function(){plSetPlaying(false);});
+    v.addEventListener('ended',function(){
+      plSetPlaying(false);
+      PL.t=PL.dur;plPaint();
+      /* автопереход к следующей серии — как в старой версии */
+      if(liveAutoplay&&liveHasEps&&!PL.trailer)nextEpisode();
+    });
+    v.addEventListener('error',function(){
+      if(liveHlsInst)return;
+      toast('Поток недоступен — попробуйте другой источник');
+    });
     var tryPlay=function(){
       if(!liveAutoplay)return;
       var p=v.play();
-      if(p&&p.catch)p.catch(function(){v.muted=true;var q=v.play();if(q&&q.catch)q.catch(function(){});});
+      if(p&&p.catch)p.catch(function(){
+        v.muted=true;VOL.muted=true;volUI();
+        var q=v.play();if(q&&q.catch)q.catch(function(){});
+      });
     };
     if(/\.m3u8(\?|#|$)/i.test(url)&&!v.canPlayType('application/vnd.apple.mpegurl')){
       liveLoadScript([
@@ -128,6 +174,44 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
       v.src=url;
       tryPlay();
     }
+  }
+
+  /* Kinobox: скрипт kinobox.js ищет балансировщики по ID Кинопоиска
+     (то же, что в старой версии: window.kinobox + search.kinopoisk) */
+  function liveKinobox(kpId){
+    liveClearStage();
+    var d=document.createElement('div');
+    d.className='pl-live-iframe';
+    d.id='kinobox-root';
+    stage.appendChild(d);
+    stage.classList.add('is-embed','is-live-embed');
+    var boot=function(){
+      if(!window.kinobox){toast('Kinobox не загрузился');return;}
+      try{
+        window.kinobox('#kinobox-root',{
+          baseUrl:'https://fbphdplay.top/',
+          search:{kinopoisk:kpId}
+        });
+      }catch(_){toast('Ошибка Kinobox');}
+    };
+    if(window.kinobox){boot();return;}
+    var s=document.getElementById('kinobox-script');
+    if(s){
+      /* скрипт уже грузится — ждём появления window.kinobox */
+      var t0=Date.now();
+      (function wait(){
+        if(window.kinobox){boot();return;}
+        if(Date.now()-t0>15000){toast('Таймаут загрузки Kinobox');return;}
+        setTimeout(wait,200);
+      })();
+      return;
+    }
+    s=document.createElement('script');
+    s.id='kinobox-script';
+    s.src='https://fbphdplay.top/kinobox.js';
+    s.onload=function(){liveLoadedScripts['kinobox']=1;boot();};
+    s.onerror=function(){toast('Не удалось загрузить Kinobox');};
+    document.head.appendChild(s);
   }
 
   /* трейлер: настоящий, если у тайтла есть ссылка (YouTube/видео) */
@@ -188,12 +272,25 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
       source:src.id,
       season:liveHasEps?VW.season:null,
       episode:liveHasEps?VW.ep:null,
-      voice:(src.caps&&src.caps.voice&&VW.voice)?VW.voice:null
+      voice:(src.caps&&src.caps.voice&&VW.voice)?VW.voice:null,
+      quality:LIVE_Q||null
     }).then(function(r){
       stage.classList.remove('is-loading');
       if(!r||!r.url){toast('У источника «'+src.name+'» пока нет потока');return;}
-      if(r.kind==='hls')livePlayVideo(r.url);
-      else liveEmbedIframe(r.url);
+      if(r.kind==='hls'){
+        /* свой плеер: меню качества реально переключает поток */
+        PLQ.items=['Авто','1080p','720p','480p'];
+        PLQ.cur=({'fhd':'1080p','hd':'720p','sd':'480p'})[LIVE_Q||'hd']||'720p';
+        $('#plQ').textContent=PLQ.cur;
+        liveNativeVideo(r.url);
+      }else{
+        /* внешний iframe / kinobox — качество и озвучки у них свои */
+        PLQ.items=['Авто','2160p','1080p','720p','480p'];
+        PLQ.cur='Авто';
+        $('#plQ').textContent=PLQ.cur;
+        if(r.kind==='kinobox'&&r.kinopoisk_id)liveKinobox(r.kinopoisk_id);
+        else liveEmbedIframe(r.url);
+      }
     }).catch(function(e){
       stage.classList.remove('is-loading');
       liveClearStage();
@@ -201,6 +298,20 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
       toast('«'+src.name+'»: '+(e&&e.message?e.message:'поток недоступен'));
     });
   }
+
+  /* выбор качества в живом режиме: реально работает у Anilibria (HLS),
+     у внешних iframe качество переключает сам плеер источника */
+  LIVE_QUALITY_FN=function(v){
+    if(!LIVE_VID){
+      toast('Качество переключает сам плеер источника');
+      return;
+    }
+    var q={'Авто':'hd','1080p':'fhd','720p':'hd','480p':'sd'}[v]||'hd';
+    if(q===LIVE_Q)return;
+    LIVE_Q=q;
+    liveSeekPct=PL.dur?PL.t/PL.dur:0;   /* вернём позицию после пересбора */
+    liveApply();
+  };
 
   /* подменяем демо-пайплайн: все переключатели сходятся в vwApply */
   vwApply=function(resume){
@@ -221,7 +332,7 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
       $('#plSrcChip').classList.add('hidden');
       $('#plNext').classList.add('hidden');
       PL.dur=0;PL.t=0;plPaint();
-      if(/\.(mp4|webm)(\?|#|$)/i.test(liveTrailer))livePlayVideo(liveTrailer);
+      if(/\.(mp4|webm)(\?|#|$)/i.test(liveTrailer))liveNativeVideo(liveTrailer);
       else liveEmbedIframe(liveTrailer);
       return;
     }
@@ -318,294 +429,14 @@ TITLE_PLAYERS_LIVE = r'''/* ---------- KVUION-LIVE: живые плееры и �
 
 '''
 
-# v1 — блок, вставлявшийся до v2 (нужен для точной замены в уже
-# пропатченных страницах: страница содержит его байт-в-байт)
-TITLE_PLAYERS_LIVE_V1 = r'''/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда ----------
-   В live-режиме плеер перестаёт быть демо-макетом:
-   • список источников — GET /api/v1/titles/{id}/players (без входа);
-   • ссылка на поток — POST /api/v1/players/resolve;
-   • kind=iframe (Kodik и внешние) — настоящий <iframe> на сцене;
-   • kind=hls (Anilibria) — свой <video> + hls.js (нативные контролы);
-   • трейлер — если у тайтла есть tp.trailer (YouTube) — настоящий,
-     если нет — кнопка «Трейлер» и фейковая миниатюра скрываются;
-   • превью карточек берёт wideList с бэкенда (не wide2..4).
-   Если источников у тайтла нет — честная плашка вместо фейковых
-   дропдаунов. В демо-режиме всё работает как раньше. */
-(function(){
-  if(KuvionData.mode!=='live')return;
-  if(!TP||!TP.id)return;
-
-  var liveCss=document.createElement('style');
-  liveCss.textContent=
-    '.pl-live-iframe{position:absolute;inset:0;width:100%;height:100%;border:0;z-index:7;background:#000}'+
-    '.pl-live-video{position:absolute;inset:0;width:100%;height:100%;border:0;z-index:7;background:#000}'+
-    '.player-stage.is-live-embed .pl-frame,.player-stage.is-live-hls .pl-frame{display:none}'+
-    '.player-stage.is-live-embed .pl-embed,.player-stage.is-live-hls .pl-embed{display:none}';
-  document.head.appendChild(liveCss);
-
-  var liveItems=[];
-  var liveReady=false;      /* true, когда список источников получен */
-  var liveAutoplay=false;   /* автозапуск <video> — только после клика */
-  var liveHasEps=false;
-  var liveHlsInst=null;
-  var liveLoadedScripts={};
-
-  /* демо-версии — пока источники не получены, плеер работает как макет */
-  var vwApplyDemo=vwApply,plStartDemo=plStart,nextEpisodeDemo=nextEpisode,
-      setSrcPoolDemo=setSrcPool,setSrcMethodDemo=setSrcMethod,
-      plLoadSwapDemo=plLoadSwap,pvFillDemo=pvFill;
-
-  function liveClearStage(){
-    var f=stage.querySelector('.pl-live-iframe');
-    if(f)f.remove();
-    var v=stage.querySelector('.pl-live-video');
-    if(v){
-      try{v.pause();v.removeAttribute('src');v.load();}catch(_){ }
-      v.remove();
-    }
-    if(liveHlsInst){try{liveHlsInst.destroy();}catch(_){ }liveHlsInst=null;}
-    stage.classList.remove('is-live-embed','is-live-hls');
-  }
-
-  function liveEmbedIframe(url){
-    liveClearStage();
-    var f=document.createElement('iframe');
-    f.className='pl-live-iframe';
-    f.src=url;
-    f.allow='autoplay; fullscreen; encrypted-media; picture-in-picture';
-    f.setAttribute('allowfullscreen','');
-    stage.appendChild(f);
-    stage.classList.add('is-embed','is-live-embed');
-  }
-
-  function liveLoadScript(srcs,ok){
-    if(!srcs.length){toast('Не удалось загрузить HLS-плеер');return;}
-    var url=srcs[0];
-    if(liveLoadedScripts[url]){ok&&ok();return;}
-    var s=document.createElement('script');
-    s.src=url;
-    s.onload=function(){liveLoadedScripts[url]=1;ok&&ok();};
-    s.onerror=function(){liveLoadScript(srcs.slice(1),ok);};
-    document.head.appendChild(s);
-  }
-
-  function livePlayVideo(url){
-    liveClearStage();
-    var v=document.createElement('video');
-    v.className='pl-live-video';
-    v.controls=true;
-    v.playsInline=true;
-    v.setAttribute('playsinline','');
-    stage.appendChild(v);
-    stage.classList.add('is-embed','is-live-hls');
-    var tryPlay=function(){
-      if(!liveAutoplay)return;
-      var p=v.play();
-      if(p&&p.catch)p.catch(function(){v.muted=true;var q=v.play();if(q&&q.catch)q.catch(function(){});});
-    };
-    if(/\.m3u8(\?|#|$)/i.test(url)&&!v.canPlayType('application/vnd.apple.mpegurl')){
-      liveLoadScript([
-        'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js',
-        'https://cdnjs.cloudflare.com/ajax/libs/hls.js/1.5.20/hls.min.js'
-      ],function(){
-        if(!window.Hls||!window.Hls.isSupported()){v.src=url;tryPlay();return;}
-        liveHlsInst=new window.Hls({enableWorker:true});
-        liveHlsInst.loadSource(url);
-        liveHlsInst.attachMedia(v);
-        liveHlsInst.on(window.Hls.Events.MANIFEST_PARSED,tryPlay);
-        liveHlsInst.on(window.Hls.Events.ERROR,function(_,d){
-          if(d&&d.fatal)toast('Поток оборвался — попробуйте другой источник');
-        });
-      });
-    }else{
-      v.src=url;
-      tryPlay();
-    }
-  }
-
-  /* трейлер: настоящий, если у тайтла есть ссылка (YouTube/видео) */
-  function liveTrailerUrl(u){
-    if(!u||typeof u!=='string')return null;
-    var m=u.match(/(?:youtube(?:-nocookie)?\.com\/(?:watch\?[^#]*v=|embed\/|shorts\/)|youtu\.be\/)([\w-]{6,})/);
-    if(m)return 'https://www.youtube-nocookie.com/embed/'+m[1]+'?autoplay=1&rel=0&modestbranding=1';
-    if(/^https?:\/\//i.test(u)&&/\.(mp4|webm|m3u8)(\?|#|$)/i.test(u))return u;
-    return null;
-  }
-  var liveTrailer=liveTrailerUrl(TP.trailer);
-  if(!liveTrailer){
-    var tb=$('#tpTrailer');
-    if(tb)tb.style.display='none';
-  }
-
-  function liveApply(){
-    if(!liveItems.length){
-      liveClearStage();
-      stage.classList.remove('is-loading','is-embed');
-      $('#plPanel').classList.add('hidden');
-      $('#plEpsWrap').classList.add('hidden');
-      $('#plNext').classList.add('hidden');
-      $('#plNotice').classList.remove('hidden');
-      $('#plNoticeText').innerHTML='У этого тайтла пока <b>нет добавленных плееров</b>. Источники появятся, когда их зальют в базу.';
-      return;
-    }
-    var src=null;
-    for(var i=0;i<liveItems.length;i++)if(liveItems[i].id===VW.src){src=liveItems[i];break;}
-    if(!src)src=liveItems[0];
-    VW.src=src.id;
-    PL.trailer=false;
-    $('#plChip').classList.remove('is-trailer');
-    $('#plChip').style.display='none';     /* «сезон · серия» — только с картой серий */
-    $('#plSrcChip').classList.remove('hidden');
-    $('#plSrcChip').textContent=src.name;
-    $('#plPanel').classList.remove('hidden');
-    renderDrops();
-    renderEps();
-    var seasonList=SRC_SEASONS[src.id]||[];
-    liveHasEps=!!(src.caps&&src.caps.eps&&seasonList.length>0);
-    $('#plNext').classList.toggle('hidden',!liveHasEps);
-    if(liveHasEps){
-      $('#plNotice').classList.add('hidden');
-    }else{
-      $('#plEpsWrap').classList.add('hidden');
-      $('#plNotice').classList.remove('hidden');
-      $('#plNoticeText').innerHTML='Сезоны, серии и озвучку переключайте <b>в панели самого плеера</b> «'+src.name+'».';
-    }
-    stage.classList.add('is-loading');
-    $('#plLoadText').textContent='Загружаем поток «'+src.name+'»…';
-    KuvionData.api.resolve({
-      title_id:Number(TP.id),
-      source:src.id,
-      season:liveHasEps?VW.season:null,
-      episode:liveHasEps?VW.ep:null,
-      voice:(src.caps&&src.caps.voice&&VW.voice)?VW.voice:null
-    }).then(function(r){
-      stage.classList.remove('is-loading');
-      if(!r||!r.url){toast('У источника «'+src.name+'» пока нет потока');return;}
-      if(r.kind==='hls')livePlayVideo(r.url);
-      else liveEmbedIframe(r.url);
-    }).catch(function(e){
-      stage.classList.remove('is-loading');
-      liveClearStage();
-      toast('«'+src.name+'»: '+(e&&e.message?e.message:'поток недоступен'));
-    });
-  }
-
-  /* подменяем демо-пайплайн: все переключатели сходятся в vwApply */
-  vwApply=function(resume){
-    if(!liveReady){vwApplyDemo(resume);return;}
-    liveApply();
-  };
-  plStart=function(trailer){
-    if(!liveReady){plStartDemo(trailer);return;}
-    liveAutoplay=true;
-    clearTimeout(plLoadT);
-    stage.classList.remove('is-loading');
-    $('#playerBlock').scrollIntoView({behavior:'smooth',block:'center'});
-    if(trailer&&liveTrailer){
-      PL.trailer=true;
-      $('#plChip').style.display='';
-      $('#plChip').textContent='Трейлер';
-      $('#plChip').classList.add('is-trailer');
-      $('#plSrcChip').classList.add('hidden');
-      $('#plNext').classList.add('hidden');
-      PL.dur=0;PL.t=0;plPaint();
-      if(/\.(mp4|webm)(\?|#|$)/i.test(liveTrailer))livePlayVideo(liveTrailer);
-      else liveEmbedIframe(liveTrailer);
-      return;
-    }
-    liveApply();
-  };
-  nextEpisode=function(){
-    if(!liveReady){nextEpisodeDemo();return;}
-    if(PL.trailer)return;
-    if(!liveHasEps){toast('Серии переключайте в панели самого плеера');return;}
-    var nums=SRC_SEASONS[VW.src]||[];
-    var cur=SEASONS.find(x=>x.n===VW.season);
-    if(cur&&VW.ep<cur.count){VW.ep=VW.ep+1;vwSave();liveAutoplay=true;liveApply();return;}
-    var i=nums.indexOf(VW.season);
-    if(i>-1&&i<nums.length-1){VW.season=nums[i+1];VW.ep=1;vwSave();liveAutoplay=true;liveApply();toast('Сезон '+VW.season+' · серия 1');return;}
-    toast('Это последняя доступная серия');
-  };
-  /* «Лаборатория» больше не рулит набором плееров — он приходит с бэкенда */
-  setSrcPool=function(m){
-    if(!liveReady){setSrcPoolDemo(m);return;}
-    toast('Набор плееров этого тайтла приходит с бэкенда');
-  };
-  setSrcMethod=function(m){
-    if(!liveReady){setSrcMethodDemo(m);return;}
-    toast('Метод встраивания выбирается автоматически');
-  };
-  /* любое переключение через plLoadSwap — это действие пользователя:
-     после него наш <video> можно запускать автоматически */
-  plLoadSwap=function(label,fn,force){
-    liveAutoplay=true;
-    plLoadSwapDemo(label,fn,force);
-  };
-
-  /* превью карточек: wideList с бэкенда, без фейкового трейлера */
-  pvFill=function(t){
-    pvFillDemo(t);
-    var wides=(t.wideList&&t.wideList.length?t.wideList:[t.wide,t.wide2,t.wide3,t.wide4]).filter(Boolean);
-    var shots=wides.length>=2?wides:wides.concat(t.poster).filter(Boolean);
-    PVD.media=shots.map(s=>({kind:'shot',src:s}));
-    var strip=$('#pvThumbs');
-    if(PVD.media.length){
-      strip.innerHTML=PVD.media.map((m,i)=>
-        `<button class="pv-thumb" data-m="${i}"><img src="${m.src}" alt="" loading="lazy"></button>`).join('');
-      pvSetMedia(0);
-    }else{
-      strip.innerHTML='';
-      $('#pvImg').removeAttribute('src');
-      clearInterval(PVD.frameT);
-    }
-  };
-
-  KuvionData.api.players(TP.id).then(function(res){
-    liveItems=((res&&res.items)||[]).filter(x=>x&&x.id);
-    liveReady=true;
-    if(!liveItems.length){
-      console.info('[kuvion-live] у тайтла нет источников — показываем заглушку');
-      liveApply();
-      return;
-    }
-    /* перестраиваем реестр источников под живые данные */
-    SRC_ALL.length=0;
-    liveItems.forEach(function(it){
-      SRC_ALL.push({id:it.id,name:it.name||it.id,native:!!it.native,
-        fallback:!!it.fallback,hue:it.hue||null,
-        cap:it.caps||{seasons:false,eps:false,voice:false}});
-      SRC_VOICES[it.id]=it.voices||[];
-      /* сезон показываем, только если он есть и в данных тайтла
-         (иначе не знаем числа серий), и только если источник
-         отдаёт сезонные ссылки */
-      SRC_SEASONS[it.id]=(it.seasons||[]).filter(function(n){
-        return SEASONS.some(function(s){return s.n===n;});
-      });
-    });
-    srcPool=liveItems.map(function(it){return it.id;});
-    if(srcPool.indexOf(VW.src)<0)VW.src=srcPool[0];
-    var nums=SRC_SEASONS[VW.src]||[];
-    if(nums.length){
-      if(nums.indexOf(VW.season)<0)VW.season=nums[0];
-      var s=SEASONS.find(x=>x.n===VW.season);
-      VW.ep=Math.min(Math.max(1,VW.ep||1),s?s.count:1);
-    }else{
-      VW.season=null;VW.ep=null;
-    }
-    VW.voice=(SRC_VOICES[VW.src]||[])[0]||'';
-    liveApply();
-  }).catch(function(e){
-    console.warn('[kuvion-live] плееры: '+e.message);
-  });
-})();
-
-'''
-
-# блок плееров в живой странице: от маркера начала до первого
-# `})();` (единственный в блоке — закрытие IIFE)
+# блок плееров в живой странице: от маркера начала до следующего
+# автоэкспорт-комментария (внутри блока есть вложенные IIFE — резать
+# по первому `})();` нельзя, оставался дублирующийся хвост).
+# Замена через lambda — в блоке есть обратные слэши JS-регулярок.
 PLAYERS_BLOCK_RE = re.compile(
-    r"/\* -+ KVUION-LIVE: живые плееры и трейлер из бэкенда( \(v2\))? -+\n"
-    r"[\s\S]*?\}\)\(\);\n"
+    r"/\* -+ KVUION-LIVE: живые плееры и трейлер из бэкенда( \(v\d+\))? -+\n"
+    r"[\s\S]*?"
+    r"(?=/\* KVUION-LIVE: объявления этого блока)"
 )
 
 TITLE_POSTERCARD_OLD = '''function posterCard(t){
@@ -844,14 +675,10 @@ def repatch_v21(root: Path, rel: str) -> bool:
 
     if rel == "title/index.html":
         ok = True
-        if PLAYERS_LIVE_V2_MARKER in text:
-            pass  # блок плееров уже v2 — идемпотентно, ничего не делаем
-        elif TITLE_PLAYERS_LIVE_V1 in text:
-            # v1 вставлен предыдущей сборкой — заменяем байт-в-байт на v2
-            text = text.replace(TITLE_PLAYERS_LIVE_V1, TITLE_PLAYERS_LIVE, 1)
+        if PLAYERS_LIVE_V3_MARKER in text:
+            pass  # блок плееров уже v3 — идемпотентно
         elif PLAYERS_BLOCK_RE.search(text):
-            # блок есть, но байты v1 не совпали (страница собрана иначе) —
-            # вырезаем блок по границам (маркер → первый `})();`) и вставляем v2
+            # блок есть (любая версия) — заменяем целиком по границам
             text = PLAYERS_BLOCK_RE.sub(lambda _: TITLE_PLAYERS_LIVE, text, count=1)
         elif PLAYERS_LIVE_MARKER not in text:
             pos = text.rfind(AUTOEXPORT_HEADER)
