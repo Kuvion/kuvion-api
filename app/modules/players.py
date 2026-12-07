@@ -4,7 +4,7 @@
 кроме Anilibria — её прямой HLS играет собственный плеер сайта.
 
 Kinobox — НЕ плеер, а агрегатор: по ID Кинопоиска/IMDb тайтла его API
-отдаёт список встроенных внешних плееров (Alloha, Veoveo, Turbo,
+отдаёт список встроенных внешних плееров (Alloha, VeoVeo, Turbo,
 Collaps, ...). Каждый из них попадает в список выбора плеера
 отдельным пунктом и встраивается своим iframe (озвучки агрегатора
 превращаются в пункты дропдауна «Озвучка»). Источник, найденный у
@@ -25,7 +25,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import CurrentUser, DbDep, OptionalUser
 from app.core.config import get_settings
 from app.core.errors import ApiError
-from app.models.catalog import ExternalId
+from app.models.catalog import ExternalId, Season
 from app.models.players import PlayerSource, TitlePlayer, Translation, WatchProgress
 
 router = APIRouter(tags=["players"])
@@ -373,16 +373,21 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
       1. title_players — ссылки, сохранённые в базе (миграция старого
          каталога: kodik/anilibria);
       2. агрегатор Kinobox — по ID Кинопоиска/IMDb отдаёт встроенные
-         плееры (Alloha, Veoveo, Turbo, Collaps, ...) с озвучками;
+         плееры (Alloha, VeoVeo, Turbo, Collaps, ...) с озвучками;
          каждый — отдельный пункт списка, встраивается своим iframe.
+    Anilibria (kind=hls): ссылка в title_players одна на весь релиз
+    (season=NULL, url = id/alias релиза) — карту серий берём у самого
+    релиза: seasons + episodes {сезон: число серий} (кэш 10 мин),
+    по ней фронт строит полосу серий и переключает их в нашем плеере.
     """
-    rows = await db.execute(
+    rows = (await db.execute(
         select(TitlePlayer, PlayerSource)
         .options(selectinload(TitlePlayer.translation))
         .join(PlayerSource, PlayerSource.id == TitlePlayer.source_id)
         .where(TitlePlayer.title_id == title_id)
-    )
+    )).all()
     by_src: dict[str, dict] = {}
+    hls_link: dict[str, tuple[str, int | None]] = {}
     for link, src in rows:
         slot = by_src.setdefault(src.id, {
             "id": src.id, "name": src.name, "native": src.native, "kind": link.kind,
@@ -393,6 +398,8 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
             slot["seasons"].add(link.season)
         if link.translation:
             slot["voices"].add(link.translation.title)
+        if link.kind == "hls" and link.url and src.id not in hls_link:
+            hls_link[src.id] = (link.url, link.season)
 
     # Kinobox — агрегатор: его встроенные плееры становятся источниками
     # тайтла. Одноимённая строка из title_players заменяется (ссылка
@@ -420,6 +427,30 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
     for s in items:
         s["seasons"] = sorted(s["seasons"])
         s["voices"] = sorted(s["voices"])
+
+    # Anilibria (kind=hls): сезон и число серий — у самого релиза;
+    # номер сезона, если у ссылки его нет, — из Seasons тайтла (или 1)
+    if hls_link:
+        title_seasons = {s.number: (s.episode_count or 0) for s in await db.scalars(
+            select(Season).where(Season.title_id == title_id))}
+        provider = get_player_provider("anilibria")
+        for s in items:
+            if s["kind"] != "hls" or s["id"] not in hls_link:
+                continue
+            alias, link_season = hls_link[s["id"]]
+            s_num = link_season if link_season is not None else (
+                min(title_seasons) if title_seasons else 1)
+            n_eps = 0
+            if provider is not None and alias and ".m3u8" not in alias:
+                try:
+                    release = await provider.release(alias)
+                    n_eps = len(release.get("episodes") or []) \
+                        or int(release.get("episodes_total") or 0)
+                except Exception:
+                    n_eps = 0   # API Anilibria недоступен — карта серий недоступна
+            s["seasons"] = sorted(set(s["seasons"]) | {s_num})
+            if n_eps > 0:
+                s["episodes"] = {str(s_num): int(n_eps)}
     return {"items": items}
 
 
@@ -458,16 +489,22 @@ async def resolve(data: ResolveIn, request: Request, db: DbDep, user: OptionalUs
                     "voice": voice, "kinobox": True}
 
     # 2) ссылки из базы (миграция: kodik-iframe, anilibria-hls)
-    rows = await db.scalars(
+    rows = list(await db.scalars(
         select(TitlePlayer)
         .options(selectinload(TitlePlayer.translation))
         .where(
             TitlePlayer.title_id == data.title_id,
             TitlePlayer.source_id == data.source,
-            TitlePlayer.season == data.season if data.season is not None else TitlePlayer.season.is_(None),
         )
-    )
-    candidates = [r for r in rows]
+    ))
+    if data.season is not None:
+        candidates = [r for r in rows if r.season == data.season]
+        if not candidates:
+            # у Anilibria ссылка одна на весь релиз (season=NULL):
+            # серию выбирает episode, сезон — карта серий фронта
+            candidates = [r for r in rows if r.season is None and r.kind == "hls"]
+    else:
+        candidates = [r for r in rows if r.season is None]
     if data.episode is not None:
         exact = [r for r in candidates if r.episode == data.episode] or \
                 [r for r in candidates if r.episode is None]

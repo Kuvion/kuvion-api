@@ -107,7 +107,7 @@ class AnilibriaProvider(Provider):
         return data
 
     async def franchise(self, release_id: str | int) -> dict:
-        """Франшиза релиза: {id, name, releases: [{id, alias, names}]}"""
+        """Франшиза релиза: {id, name, releases: [{id, alias, names}]}."""
         await self.limiter.wait()
         return await self.get(f"/anime/franchises/release/{release_id}")
 
