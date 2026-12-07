@@ -633,13 +633,13 @@ CATALOG_POSTERCARD_NEW = '''function posterCard(t){
 CATALOG_FIXES = [
     (
         '''/* жанры для панели: по частоте среди тайтлов */
-const GENRES=()=>{
+const GENRES=(()=>{
   const f={};
   Object.values(TITLES).forEach(t=>t.genres.forEach(g=>f[g]=(f[g]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
 })();
 /* страны производства для панели: по частоте среди тайтлов */
-const COUNTRIES=()=>{
+const COUNTRIES=(()=>{
   const f={};
   Object.values(TITLES).forEach(t=>t.country.forEach(c=>f[c]=(f[c]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
@@ -647,13 +647,13 @@ const COUNTRIES=()=>{
         '''/* KVUION-LIVE-DEF: бэкендные карточки могут прийти без страны
    (тайтл без стран в базе) — без || [] цикл падал на TypeError
    и уводил с собой всю страницу каталога */
-const GENRES=()=>{
+const GENRES=(()=>{
   const f={};
   Object.values(TITLES).forEach(t=>(t.genres||[]).forEach(g=>f[g]=(f[g]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
 })();
 /* страны производства для панели: по частоте среди тайтлов */
-const COUNTRIES=()=>{
+const COUNTRIES=(()=>{
   const f={};
   Object.values(TITLES).forEach(t=>(t.country||[]).forEach(c=>f[c]=(f[c]||0)+1));
   return Object.keys(f).sort((a,b)=>f[b]-f[a]||a.localeCompare(b,'ru'));
