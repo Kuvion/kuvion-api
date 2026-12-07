@@ -109,6 +109,17 @@ class Settings(BaseSettings):
     kinobox_base: str = "https://fbphdplay.top"
     kinobox_cache_ttl: int = 1800    # кэш списка плееров, сек
 
+    # --- Кэш готовых сборок (таблица cache_entries) ---
+    # Главная: собирается редко, раздаётся из сохранённого пула —
+    # «раз в сутки», как просили; окно протухания (stale-while-revalidate):
+    # старую отдаём сразу, пересборка идёт в фоне.
+    home_cache_ttl_min: int = 1440       # свежесть главной, мин (1440 = сутки)
+    home_cache_stale_days: int = 7       # до скольки дней отдаём старую
+    # Расписание AniLiberty (неделя Пн–Вс): серия выходит раз в день,
+    # получаса достаточно; при недоступности API отдаём старое до 6 часов.
+    anilibria_cache_ttl_min: int = 30
+    anilibria_cache_stale_min: int = 360
+
     # --- Модули (ядро + расширения) ---
     modules: str = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
 

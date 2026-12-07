@@ -31,6 +31,9 @@ class MangaTitle(Base):
     kind: Mapped[str] = mapped_column(String(16), default="manga")  # manga|manhwa|manhua
     name_ru: Mapped[str] = mapped_column(String(255), index=True)
     name_orig: Mapped[str | None] = mapped_column(String(255))
+    # нормализованные названия для поиска без локали БД (как у catalog.Title;
+    # ensure_search_support добавляет колонку в существующую БД и триграммный индекс)
+    search_blob: Mapped[str | None] = mapped_column(Text)
     description: Mapped[str | None] = mapped_column(Text)
     year: Mapped[int | None] = mapped_column(Integer)
     end_year: Mapped[int | None] = mapped_column(Integer)
@@ -82,3 +85,16 @@ class MangaStatus(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+# search_blob считается в Python — не зависит от локали БД (см. catalog.Title)
+from sqlalchemy import event  # noqa: E402
+
+from app.services.normalize import build_search_blob  # noqa: E402
+
+
+@event.listens_for(MangaTitle, "before_insert")
+@event.listens_for(MangaTitle, "before_update")
+def _manga_search_blob(mapper, connection, target):  # noqa: ANN001
+    alts = (target.extra or {}).get("alt_names") or []
+    target.search_blob = build_search_blob(target.name_ru, target.name_orig, alt=alts)

@@ -40,9 +40,21 @@ async def lifespan(_app: FastAPI):
     except Exception as _ex:  # noqa: BLE001 — сеялка не должна ронять старт
         print(f"[kuvion] TMDB-автозапуск пропущен: {_ex}", flush=True)
 
+    # главная: прогреваем «сохранённый пул» (кэш раз в сутки, cache_entries);
+    # после простоя/первого старта пересборка идёт в фоне — первый посетитель
+    # не ждёт сборку
+    warm_task = None
+    try:
+        from app.modules.spaces import warm_home_cache
+
+        warm_task = asyncio.create_task(warm_home_cache())
+    except Exception as _ex:  # noqa: BLE001 — прогрев не должен ронять старт
+        print(f"[kuvion] прогрев главной пропущен: {_ex}", flush=True)
+
     yield
-    if tmdb_task is not None and not tmdb_task.done():
-        tmdb_task.cancel()
+    for task in (tmdb_task, warm_task):
+        if task is not None and not task.done():
+            task.cancel()
 
     # закрываем HTTP-клиенты внешних провайдеров, если они создавались
     from app.modules.players import close_providers

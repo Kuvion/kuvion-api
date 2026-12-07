@@ -1,4 +1,5 @@
 """Все SQLAlchemy-модели (импорт для регистрации в Base.metadata)."""
+from app.models.core import CacheEntry  # noqa: F401
 from app.models.users import Notification, RefreshToken, User, UserSettings  # noqa: F401
 from app.models.catalog import (  # noqa: F401
     Country, Episode, ExternalId, Franchise, Genre, Person, Role, ScheduleSlot,
