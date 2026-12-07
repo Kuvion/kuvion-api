@@ -30,7 +30,7 @@ Interactive-документация: `/api/docs` (Swagger).
 
 | Метод | Путь | Параметры | Возвращает |
 |---|---|---|---|
-| GET | `/spaces/home` | — | `{status, titles{}, hero[], cont[], rows{trend, anime, new}}`; `cont` — «продолжить просмотр» (для авторизованных) |
+| GET | `/spaces/home` | — | `{status, titles{}, hero[], cont[], rows{trend, popular, top, new, series, topSeries, anime}}`; `cont` — «продолжить просмотр» (для авторизованных). Ряды — как HOME_SECTIONS старой версии («В тренде / Популярное сейчас / Лучшие по рейтингу / Новинки / Популярные сериалы / Лучшие сериалы / Аниме»), строятся по каталогу: популярность = голоса (`vote_count`), топы = рейтинг; карточки без голосов/рейтинга (kodik-минималки) в ряды не попадают. **Кэш**: сборка раз в сутки (`home_cache_ttl_min`) сохраняется в `cache_entries` и раздаётся из «пула»; протухшая — отдаётся сразу, пересобирается в фоне (stale-while-revalidate, окно `home_cache_stale_days`). Персональное (статусы, «Продолжить просмотр») накладывается поверх кэша на каждый запрос |
 | GET | `/spaces/catalog` | `limit` (1–200, по умолч. 60) | `{status, titles{}}` |
 | GET | `/spaces/title` | `id` — title_id или slug (`kp:77044`) | `{status, titles{}, tp, stills[], chars[], castPeople[], chronology[], seasons[], similar[], popular[]}` |
 | GET | `/spaces/manga` | — | `{now, status, statusFull, titles{}}` (карточки манги) |
@@ -39,7 +39,7 @@ Interactive-документация: `/api/docs` (Swagger).
 | GET | `/spaces/colls` | — | `{key, posters{}, demo[], seed[]}` |
 | GET | `/spaces/collections` | — | публичные подборки |
 | GET | `/spaces/collnew` | — (авторизация) | свои подборки (редактор) |
-| GET | `/spaces/schedule` | — | `{status, titles{}, grid[{wd, day, items[]}]}` |
+| GET | `/spaces/schedule` | — | `{status, titles{}, grid[{wd, day, items[]}]}`; `wd` — 0=Пн..6=Вс (как индексирует фронт). Сетка — слияние локальных слотов (`schedule_slots`, редактируемых) и недели AniLiberty (кэш `anilibria_cache_ttl_min`): релизы склеиваются с каталогом по shikimori/anilibria ID, у найденных — наша карточка (клик открывает страницу тайтла), у остальных — синтетическая с id `anilibria:<id>`. items[i] = `{t: карточка, time: "22:30"|null, ep, fin, src: local|anilibria}` |
 | GET | `/spaces/search` | `q` | `{status, titles{}, persons{}, query}` |
 | GET | `/spaces/notifs` | — (авторизация) | уведомления |
 | GET | `/spaces/profile` | — (авторизация) | профиль + статистика |
@@ -62,9 +62,10 @@ Interactive-документация: `/api/docs` (Swagger).
 | GET | `/titles/{id}/people` | `{chars[], castPeople[]}` |
 | GET | `/titles/by-external/{source}/{value}` | резолв по внешнему ID (kinopoisk, shikimori, imdb, …) |
 | GET | `/titles/by-key/{key}` | резолв по любому ключу: числовой id, старый canonical_id (`kp:258621`, `title:западня:1950`), название |
-| GET | `/search?q=` | единый поиск: названия, внешние ID (в т.ч. ссылки Кинопоиска/Shikimori), персоны, подборки |
+| GET | `/search?q=` | единый поиск: названия, внешние ID (в т.ч. ссылки Кинопоиска/Shikimori), персоны, подборки. Опечатки: при пустой подстроке — pg_trgm `word_similarity` (запрос против наилучшего названия в блобе, порог 0.5): «сверхестественное» без ъ находит «Сверхъестественное» |
 | GET | `/genres`, `/countries` | справочники с количеством |
-| GET | `/schedule` | сетка недели |
+| GET | `/schedule` | сетка недели (локальные слоты) |
+| GET | `/schedule/anilibria` | неделя AniLiberty Пн–Вс: `{days[{key,label,date,isToday,items}], yesterday, today, tomorrow}` — формат старой версии; у items[i] — поля релиза + `matchedId` (наш titles.id, если склеен с каталогом) + `card`. Кэш — `anilibria_cache_ttl_min` (30 мин) |
 | GET | `/home` | hero + ряды (аналог /spaces/home, но списками) |
 | GET | `/persons/{id}` | персона + фильмография |
 
