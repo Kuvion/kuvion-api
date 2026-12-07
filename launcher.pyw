@@ -594,7 +594,7 @@ def get_windows_autostart_command():
     try:
         with winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
-            r"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
             0,
             winreg.KEY_READ,
         ) as key:
@@ -617,7 +617,7 @@ def enable_windows_autostart(enabled: bool) -> bool:
         AUTOSTART_ERROR = "winreg недоступен (не Windows)"
         return False
 
-    key_path = r"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
     try:
         with winreg.OpenKey(
@@ -824,7 +824,7 @@ class ProcessManager:
         # Quick Tunnel обычно печатает:
         # https://xxxx.trycloudflare.com
         match = re.search(
-            r"https://[a-zA-Z0-9.-]+\\.trycloudflare\\.com",
+            r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com",
             text,
             re.IGNORECASE,
         )
