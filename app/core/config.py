@@ -108,6 +108,11 @@ class Settings(BaseSettings):
     kinobox_enabled: bool = True
     kinobox_base: str = "https://fbphdplay.top"
     kinobox_cache_ttl: int = 1800    # кэш списка плееров, сек
+    # Дополнительные зеркала API Kinobox через запятую — перебираются по
+    # очереди, пока какое-нибудь не ответит (последнее удачное запоминается
+    # и пробуется первым). Нужно, когда основной домен недоступен с сети
+    # пользователя без VPN/WARP: плееры всё равно приходят с зеркала.
+    kinobox_mirrors: str = "https://api.kinobox.tv,https://fbphdplay.top,https://kinobox.tube"
 
     # --- Кэш готовых сборок (таблица cache_entries) ---
     # Главная: собирается редко, раздаётся из сохранённого пула —
