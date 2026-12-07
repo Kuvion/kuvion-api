@@ -8,7 +8,7 @@ import random
 
 from fastapi import APIRouter
 from pydantic import BaseModel
-from sqlalchemy import String, and_, asc, desc, func, or_, select
+from sqlalchemy import String, and_, asc, desc, func, or_, select, text
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DbDep, OptionalUser
@@ -118,6 +118,34 @@ def _name_score(nq: str, t: Title) -> int:
 
 def _has_kinopoisk(t: Title) -> bool:
     return any(e.source == "kinopoisk" for e in (t.external or []))
+
+
+def _trgm_fuzzy(db, col, nq: str):
+    """Условие нечёткого поиска pg_trgm для колонки-блоба: None вне PostgreSQL.
+
+    • col % nq  — similarity на весь блоб (все названия разом);
+    • col %> nq — word_similarity: запрос против наилучшего «окна» блоба,
+      т.е. одного названия внутри блоба. Пропущенная/лишняя буква
+      («сверхестественное» без ъ) даёт word_similarity ~0.88 против
+      ~0.26 у similarity — блоб из нескольких названий разжижает
+      обычную похожесть, поэтому %> и ловит опечатки (как partial_ratio
+      в старом каталоге).
+    """
+    bind = db.bind
+    if bind is None or bind.dialect.name != "postgresql":
+        return None
+    return or_(col.op("%")(nq), col.op("%>")(nq))
+
+
+async def _lower_word_sim_threshold(db) -> None:
+    """Порог word_similarity 0.5 локально в текущей транзакции.
+
+    Дефолтный 0.6 пропускает одну потерянную букву в коротких названиях;
+    мусор всё равно отсекает Python-скоринг (score_name в _ranked).
+    """
+    await db.execute(
+        text("SELECT set_config('pg_trgm.word_similarity_threshold', '0.5', true)")
+    )
 
 
 async def _match_genre_ids(db, wanted_lower: list[str]) -> list[int]:
@@ -488,12 +516,15 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
         ext_ids = set(await db.scalars(select(ExternalId.title_id).where(and_(*ext_conds))))
     title_rows = _ranked(candidates, ext_ids)
 
-    # подстрочных совпадений нет → нечёткий поиск по триграммам (pg_trgm)
-    if not title_rows and nq and db.bind is not None and db.bind.dialect.name == "postgresql":
+    # подстрочных совпадений нет → нечёткий поиск по триграммам (pg_trgm):
+    # сначала word_similarity (опечатка в одном названии), добором — %
+    fuzzy_cond = _trgm_fuzzy(db, Title.search_blob, nq) if nq else None
+    if not title_rows and fuzzy_cond is not None:
         try:
+            await _lower_word_sim_threshold(db)
             fuzzy = list(await db.scalars(
                 select(Title)
-                .where(Title.search_blob.op("%")(nq))
+                .where(fuzzy_cond)
                 .options(selectinload(Title.genres), selectinload(Title.countries))
                 .order_by(desc(Title.vote_count), desc(Title.popularity))
                 .limit(SEARCH_CANDIDATE_CAP)
@@ -502,20 +533,51 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
         except Exception:  # noqa: BLE001 — нет pg_trgm: остаёмся без нечёткого поиска
             title_rows = []
 
+    # нечёткий поиск нашёл, а LIKE-подстрока нет → считаем по факту,
+    # чтобы count не спорил с items (фронт рисует «Показать все N»)
+    total_titles = total_titles or len(title_rows)
+
     start = (page - 1) * limit if full else 0
     page_titles = title_rows[start:start + limit]
 
     # ---- персоны ----
     p_stmt = select(Person).where(Person.search_blob.like(like)).order_by(desc(Person.id))
     p_total = await db.scalar(select(func.count()).select_from(p_stmt.subquery()))
-    p_rows = await db.scalars(p_stmt.limit(20 if full else 2))
+    p_rows = list(await db.scalars(p_stmt.limit(20 if full else 2)))
+    if not p_rows and nq:
+        p_fuzzy = _trgm_fuzzy(db, Person.search_blob, nq)
+        if p_fuzzy is not None:
+            try:
+                await _lower_word_sim_threshold(db)
+                p_rows = list(await db.scalars(
+                    select(Person).where(p_fuzzy)
+                    .order_by(desc(func.word_similarity(nq, Person.search_blob)), desc(Person.id))
+                    .limit(20 if full else 2)
+                ))
+            except Exception:  # noqa: BLE001 — нет pg_trgm
+                p_rows = []
+    p_total = p_total or len(p_rows)
 
     # ---- манга (манга/манхва/маньхуа) ----
     m_stmt = select(MangaTitle).where(MangaTitle.search_blob.like(like)).order_by(
         desc(MangaTitle.popularity)
     )
     m_total = await db.scalar(select(func.count()).select_from(m_stmt.subquery()))
-    m_rows = await db.scalars(m_stmt.limit(20 if full else 3))
+    m_rows = list(await db.scalars(m_stmt.limit(20 if full else 3)))
+    if not m_rows and nq:
+        m_fuzzy = _trgm_fuzzy(db, MangaTitle.search_blob, nq)
+        if m_fuzzy is not None:
+            try:
+                await _lower_word_sim_threshold(db)
+                m_rows = list(await db.scalars(
+                    select(MangaTitle).where(m_fuzzy)
+                    .order_by(desc(func.word_similarity(nq, MangaTitle.search_blob)),
+                              desc(MangaTitle.popularity))
+                    .limit(20 if full else 3)
+                ))
+            except Exception:  # noqa: BLE001 — нет pg_trgm
+                m_rows = []
+    m_total = m_total or len(m_rows)
 
     # ---- подборки (публичные + свои, если авторизован) ----
     c_conds = [Collection.is_public.is_(True)]
@@ -562,6 +624,31 @@ async def schedule(db: DbDep):
             "ep": slot.episode, "fin": slot.is_final, "title": title_card(t),
         })
     return {"items": items}
+
+
+@router.get("/schedule/anilibria")
+async def schedule_anilibria(db: DbDep):
+    """Расписание AniLiberty: неделя Пн–Вс, формат как в старой версии
+    (/api/anime/home → schedule): {days: [{key, label, date, isToday,
+    items}], yesterday, today, tomorrow}.
+
+    items[i] — поля релиза (title, poster, year, genres, episode,
+    next_episode, publish_time, …) + matchedId (наш titles.id, если релиз
+    склеен с каталогом по shikimori/anilibria ID) + card (карточка каталога
+    или заглушка с id «anilibria:<id>»). Кэш — anilibria_cache_ttl_min.
+    """
+    from app.services.schedule import anilibria_week_cached
+
+    week = await anilibria_week_cached(db)
+    if week is None:
+        return {"days": [], "yesterday": [], "today": [], "tomorrow": []}
+    # во внешний ответ _schedule-поля карточек не отдаём
+    for day in week.get("days") or []:
+        for item in day.get("items") or []:
+            card = item.get("card")
+            if isinstance(card, dict):
+                item["card"] = {k: v for k, v in card.items() if k != "_schedule"}
+    return week
 
 
 # ---------- главная ----------
