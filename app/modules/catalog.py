@@ -148,6 +148,29 @@ async def _lower_word_sim_threshold(db) -> None:
     )
 
 
+# Работает ли pg_trgm с кириллицей в ЭТОЙ базе (вердикт кэшируется на процесс).
+# На C-локали (portable PostgreSQL с --locale=C) триграммы из кириллицы не
+# извлекаются — similarity всегда 0 и SQL-фаза нечёткого поиска молча не
+# находит опечатки. Тогда нужен Python-фолбэк (скорим все названия сами).
+# НО: раньше фолбэк запускался по «trgm ничего не добавил», что верно для
+# ЛЮБОГО нормального запроса без опечаток — и Python грузил всю таблицу
+# (тайтлы+персоны+мангу, десятки тысяч строк) на каждый поиск. Отсюда
+# тормоза. Теперь фолбэк включается только когда триграммы реально сломаны
+# (проверка similarity('привет','привет') — один раз на процесс).
+_TRGM_CYRILLIC_OK: bool | None = None
+
+
+async def _trgm_cyrillic_works(db) -> bool:
+    global _TRGM_CYRILLIC_OK
+    if _TRGM_CYRILLIC_OK is None:
+        try:
+            val = await db.scalar(text("SELECT similarity('привет', 'привет')"))
+            _TRGM_CYRILLIC_OK = bool(val) and float(val) > 0.9
+        except Exception:  # noqa: BLE001 — нет pg_trgm вовсе
+            _TRGM_CYRILLIC_OK = False
+    return _TRGM_CYRILLIC_OK
+
+
 def _fuzzy_scan_ids(rows: list, nq: str, cap: int) -> list[tuple[int, int]]:
     """Python-фолбэк нечёткого поиска: [(score, id)], лучший — первый.
 
@@ -641,9 +664,11 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     # фолбэк без pg_trgm: на C-локали (portable PostgreSQL с --locale=C)
     # pg_trgm не извлекает триграммы из кириллицы — similarity всегда 0
     # и SQL-фаза молча не находит опечатки. Скорим все названия в Python,
-    # как делал старый каталог (score_name + partial_ratio). Запускаем,
-    # когда триграммы недоступны/ничего не добавили (не двойную работу).
-    if len(nq) >= 2 and not trgm_added:
+    # как делал старый каталог (score_name + partial_ratio). Запускаем
+    # ТОЛЬКО если триграммы реально сломаны (C-локаль/нет расширения) —
+    # раньше условием было «trgm ничего не добавил», что верно для любого
+    # запроса без опечаток, и Python грузил всю таблицу на каждый поиск.
+    if len(nq) >= 2 and not trgm_added and not await _trgm_cyrillic_works(db):
         try:
             _merge(await _fuzzy_titles_python(db, nq, cap=SEARCH_CANDIDATE_CAP))
         except Exception:  # noqa: BLE001
@@ -687,7 +712,7 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
                 )))
             except Exception:  # noqa: BLE001 — нет pg_trgm
                 pass
-    if len(nq) >= 2 and not p_trgm_added:
+    if len(nq) >= 2 and not p_trgm_added and not await _trgm_cyrillic_works(db):
         try:
             _merge_persons(await _fuzzy_persons_python(db, nq, 20 if full else 2))
         except Exception:  # noqa: BLE001
@@ -725,7 +750,7 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
                 )))
             except Exception:  # noqa: BLE001 — нет pg_trgm
                 pass
-    if len(nq) >= 2 and not m_trgm_added:
+    if len(nq) >= 2 and not m_trgm_added and not await _trgm_cyrillic_works(db):
         try:
             _merge_manga(await _fuzzy_manga_python(db, nq, 20 if full else 3))
         except Exception:  # noqa: BLE001
@@ -788,7 +813,7 @@ async def schedule_anilibria(db: DbDep):
     items[i] — поля релиза (title, poster, year, genres, episode,
     next_episode, publish_time, …) + matchedId (наш titles.id, если релиз
     склеен с каталогом по shikimori/anilibria ID) + card (карточка каталога
-    или заглушка с id «anilibria:<id>»). Кэш — anilibria_cache_ttl_min.
+    или заглушка с id «anilibria:<id>"). Кэш — anilibria_cache_ttl_min.
     """
     from app.services.schedule import anilibria_week_cached
 
