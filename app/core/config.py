@@ -106,13 +106,24 @@ class Settings(BaseSettings):
     # GET {kinobox_base}/api/players?kinopoisk=<id> отдаёт список плееров
     # (Alloha, Veoveo, Turbo, Collaps, ...) — каждый встраивается своим iframe.
     kinobox_enabled: bool = True
-    kinobox_base: str = "https://fbphdplay.top"
+    # fbcdnplayer.com — рабочее зеркало агрегатора (его использует
+    # kinokino.red), доступное из РФ без VPN. Прежний основной домен
+    # fbphdplay.top у части провайдеров РФ заблокирован (именно из-за
+    # него плееры пропадали без VPN), api.kinobox.tv и kinobox.tube
+    # периодически молчат. Домены агрегатора регулярно ротируются —
+    # при «плееров нет» поправьте список в .env (KINOBOX_BASE/MIRRORS).
+    kinobox_base: str = "https://fbcdnplayer.com"
     kinobox_cache_ttl: int = 1800    # кэш списка плееров, сек
-    # Дополнительные зеркала API Kinobox через запятую — перебираются по
-    # очереди, пока какое-нибудь не ответит (последнее удачное запоминается
-    # и пробуется первым). Нужно, когда основной домен недоступен с сети
-    # пользователя без VPN/WARP: плееры всё равно приходят с зеркала.
-    kinobox_mirrors: str = "https://api.kinobox.tv,https://fbphdplay.top,https://kinobox.tube"
+    # Дополнительные зеркала API Kinobox через запятую — опрашиваются
+    # параллельно, побеждает первый непустой ответ (последнее удачное
+    # запоминается и пробуется первым). Нужно, когда основной домен
+    # недоступен с сети сервера без VPN/WARP: плееры всё равно
+    # приходят с другого зеркала.
+    kinobox_mirrors: str = ("https://fbphdplay.top,https://kinobox.in,"
+                            "https://api.kinobox.tv,https://kinobox.tube")
+    # Если ВСЕ зеркала недоступны с сети сервера (жёсткий гео-блок) —
+    # рабочий HTTP-прокси, как у Kodik/TMDB:
+    kinobox_proxy: str = ""          # например http://127.0.0.1:7890
 
     # --- Кэш готовых сборок (таблица cache_entries) ---
     # Главная: собирается редко, раздаётся из сохранённого пула —

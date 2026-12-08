@@ -5,7 +5,12 @@
   GET {base}/api/players?imdb=<imdb_id>     — то же по IMDb ID
 
 Зеркала одного и того же API (JSON идентичен):
-  • fbphdplay.top — зеркало, с которого сам kinobox раздаёт kinobox.js;
+  • fbcdnplayer.com — рабочее зеркало (его использует kinokino.red),
+    доступно из РФ без VPN — основной с 2026-12-09;
+  • fbphdplay.top — прежний основной (раздаёт kinobox.js), у части
+    провайдеров РФ заблокирован без VPN — именно из-за него список
+    плееров пропадал;
+  • kinobox.in — редирект на актуальный API агрегатора;
   • api.kinobox.tv — «родной» API (с части сетей рвёт соединение/5xx);
   • kinobox.tube — запасное.
 Первым идёт домен из kinobox_base, список расширяется настройкой
@@ -13,7 +18,9 @@ kinobox_mirrors (можно переопределить в .env). Зеркал�
 последний раз, запоминается и пробуется первым. Так нет зависимости от
 одного домена: если он недоступен с сети пользователя (раньше без
 VPN/WARP плееры превращались в заглушки — зеркало молчало), список всё
-равно приходит с другого зеркала.
+равно приходит с другого зеркала. Если заблокированы ВСЕ зеркала —
+настройка kinobox_proxy (KINOBOX_PROXY в .env) гоняет запросы через
+свой HTTP-прокси, как KODIK_PROXY/TMDB_PROXY.
 
 Ответ: {"data": [
     {"type": "Alloha", "iframeUrl": "https://…",
@@ -60,7 +67,7 @@ class KinoboxProvider(Provider):
     mirror_timeout = httpx.Timeout(12.0, connect=4.0)
 
     def __init__(self):
-        super().__init__()
+        super().__init__(proxy=get_settings().kinobox_proxy or None)
         self.limiter = RateLimiter(rps=1)
         # последнее удачное зеркало — пробуем первым
         self._ok_mirror: str | None = None
