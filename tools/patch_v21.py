@@ -43,6 +43,16 @@ v8 (только собственный плеер — решение владе
     плеере; у тайтла без HLS-источника — честная заглушка;
   • трейлер (YouTube/mp4) — как был: liveEmbedIframe остаётся только
     для него; качество переключает только живой поток (LIVE_VID).
+
+v9 (Kinobox возвращается — фикс «без VPN плееров нет», 2026-12-09):
+  • бэкенд переведён на зеркало fbcdnplayer.com (fbphdplay.top
+    заблокирован у части провайдеров РФ — без VPN плееры пропадали);
+  • возвращены iframe-встройки (kind=iframe — встроенные плееры
+    агрегатора) и браузерный фолбэк: если серверный список без
+    агрегаторных плееров (зеркала молчат с сети сервера) или пуст,
+    страница сама спрашивает зеркала Kinobox (параллельно, таймаут
+    7с, AbortController) по ID Кинопоиска/IMDb и достраивает список;
+  • KB_MIRRORS в каноне обновлены: fbcdnplayer.com первым.
 """
 import re
 from pathlib import Path
@@ -58,13 +68,14 @@ PLAYERS_LIVE_V5_MARKER = "KVUION-LIVE: живые плееры и трейлер
 PLAYERS_LIVE_V6_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v6)"
 PLAYERS_LIVE_V7_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v7)"
 PLAYERS_LIVE_V8_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v8)"
+PLAYERS_LIVE_V9_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v9)"
 
 # v5: канонический JS-блок живёт в tools/players_live_v5.js —
 # правится как обычный JS-файл, здесь только загружается
 TITLE_PLAYERS_LIVE = (Path(__file__).resolve().parent / "players_live_v5.js")\
     .read_text(encoding="utf-8")
-assert PLAYERS_LIVE_V8_MARKER in TITLE_PLAYERS_LIVE, \
-    "players_live_v5.js: не найден маркер v8"
+assert PLAYERS_LIVE_V9_MARKER in TITLE_PLAYERS_LIVE, \
+    "players_live_v5.js: не найден маркер v9"
 
 
 

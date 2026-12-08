@@ -123,7 +123,8 @@ app/
   models/            SQLAlchemy: catalog, players, social, users, manga
   services/          normalize (типы/названия), identity (ключи), merge (склейка)
   providers/         Shikimori (REST+GraphQL), Kinopoisk (пул ключей),
-                     Kodik (авто-токен, прокси), AniLiberty v1
+                     Kodik (авто-токен, прокси), Kinobox (зеркала+прокси),
+                     AniLiberty v1
   modules/           роутеры: auth, users, catalog, players, spaces, mylist,
                      comments, collections, manga, plus
 scripts/             launcher (uvicorn + туннель + api-url.json),
@@ -149,4 +150,5 @@ tests/               pytest
 | Shikimori | аниме-каталог, франшизы (приоритетный) | не нужен (User-Agent) | ~5 р/с, GraphQL пачками по 10 |
 | Kinopoisk Unofficial | фильмы/сериалы/люди | `X-API-KEY`, пул | ротация при 402/429 |
 | Kodik | плеер-iframe + метаданные | авто (можно свой) | при гео-блоке — `KODIK_PROXY` |
+| Kinobox | агрегатор внешних плееров (Alloha/VeoVeo/Turbo/…) | не нужен | зеркала опрашиваются параллельно, основное — `fbcdnplayer.com` (доступен из РФ без VPN); при полном гео-блоке — `KINOBOX_PROXY` |
 | AniLiberty | HLS-потоки Anilibria | не нужен | v3 мертва, используем v1 |
