@@ -36,13 +36,14 @@ PLAYERS_LIVE_MARKER = "KVUION-LIVE: живые плееры и трейлер и
 PLAYERS_LIVE_V3_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v3)"
 PLAYERS_LIVE_V4_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v4)"
 PLAYERS_LIVE_V5_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v5)"
+PLAYERS_LIVE_V6_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v6)"
 
 # v5: канонический JS-блок живёт в tools/players_live_v5.js —
 # правится как обычный JS-файл, здесь только загружается
 TITLE_PLAYERS_LIVE = (Path(__file__).resolve().parent / "players_live_v5.js")\
     .read_text(encoding="utf-8")
-assert PLAYERS_LIVE_V5_MARKER in TITLE_PLAYERS_LIVE, \
-    "players_live_v5.js: не найден маркер v5"
+assert PLAYERS_LIVE_V6_MARKER in TITLE_PLAYERS_LIVE, \
+    "players_live_v5.js: не найден маркер v6"
 
 
 

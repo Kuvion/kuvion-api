@@ -89,6 +89,14 @@ def space_card(t: Title, status: str | None = None) -> dict:
     return card
 
 
+def _ext(t: Title, source: str) -> str | None:
+    """Внешний ID тайтла по источнику (kinopoisk/imdb) или None."""
+    for e in (t.external or []):
+        if e.source == source and (e.value or "").strip():
+            return e.value.strip()
+    return None
+
+
 def _cards_dict(titles, statuses: dict[int, str] | None = None) -> dict:
     statuses = statuses or {}
     return {str(t.id): space_card(t, statuses.get(t.id)) for t in titles}
@@ -419,6 +427,11 @@ async def space_title(db, user, key: str = "") -> dict:
         "franchise": {"id": franchise.id, "title": franchise.name_ru,
                       "orig": franchise.name_orig} if franchise else None,
         "progress": prog,
+        # внешние ID плеерных агрегаторов: фронт по ID Кинопоиска ходит
+        # к зеркалам Kinobox напрямую из браузера, когда серверу не
+        # удалось собрать список плееров (как в старой версии сайта)
+        "kp": _ext(t, "kinopoisk"),
+        "imdb": _ext(t, "imdb"),
     })
     return {
         "status": STATUS,

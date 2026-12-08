@@ -26,11 +26,15 @@ Collaps, …): каждый встраивается своим iframe и в с�
 на странице тайтла — отдельный пункт. Балансировщики, не отдающие
 iframeUrl, тайтла не имеют и отбрасываются.
 
-Ответы кэшируются в памяти (TTL из настроек, по умолчанию 30 минут):
-токены в ссылках долгоживущие, а зеркала не любят частые запросы.
-При недоступности ВСЕХ зеркал ошибка наружу не идёт — пустой список
-кэшируется на 60 секунд, чтобы не «замораживать» пустоту надолго.
+Ответы кэшируются в памяти: непустой список — TTL из настроек (30 мин,
+токены в ссылках долгоживущие), ПУСТОЙ успешный ответ — 5 минут
+(«у агрегатора нет тайтла» и мягкий рейт-лимит зеркала неотличимы,
+поэтому пустоту не храним полчаса), полный отказ всех зеркал —
+60 секунд. Каждое зеркало пробуется ДВА раза (transient-сбои Cloudflare
+— часть запросов отваливается по таймауту/челленджу, повтор через
+секунду чаще проходит). Ошибка наружу не идёт — пустой список.
 """
+import asyncio
 import time
 
 import httpx
@@ -42,12 +46,21 @@ from app.providers.base import Provider, RateLimiter
 class KinoboxProvider(Provider):
     name = "kinobox"
 
+    # «Успешно, но пусто» — короткий кэш: это может быть и честное
+    # «у агрегатора нет тайтла», и мягкий рейт-лимит зеркала (200 без
+    # данных). Полчаса такое не храним — перепроверим через 5 минут.
+    EMPTY_TTL = 300.0
+    # попыток на одно зеркало: Cloudflare-зеркала периодически рвут
+    # часть соединений — повтор через паузу обычно проходит
+    MIRROR_ATTEMPTS = 2
+    MIRROR_RETRY_PAUSE = 0.8
+
     def __init__(self):
         super().__init__()
         self.limiter = RateLimiter(rps=1)
         # своё короткое время ожидания зеркала: плееры нужны быстро,
         # а молчащий домен не должен подвешивать страницу тайтла
-        self.mirror_timeout = httpx.Timeout(9.0, connect=4.0)
+        self.mirror_timeout = httpx.Timeout(12.0, connect=4.0)
         # последнее удачное зеркало — пробуем первым
         self._ok_mirror: str | None = None
         # ключ фильтра → (момент истечения кэша, список плееров)
@@ -129,13 +142,18 @@ class KinoboxProvider(Provider):
         await self.limiter.wait()
         params = {"kinopoisk": kinopoisk} if kinopoisk else {"imdb": imdb}
         for base in self._mirrors(cfg):
-            try:
-                players = await self._fetch(base, params)
+            for attempt in range(self.MIRROR_ATTEMPTS):
+                try:
+                    players = await self._fetch(base, params)
+                except Exception:  # noqa: BLE001 — transient-сбой, пробуем ещё раз
+                    if attempt + 1 < self.MIRROR_ATTEMPTS:
+                        await asyncio.sleep(self.MIRROR_RETRY_PAUSE)
+                        continue
+                    break                     # зеркало молчит — следующее
                 self._ok_mirror = base
-                self._cache[key] = (now + cfg.kinobox_cache_ttl, players)
+                ttl = cfg.kinobox_cache_ttl if players else self.EMPTY_TTL
+                self._cache[key] = (now + ttl, players)
                 return players
-            except Exception:  # noqa: BLE001 — это зеркало не ответило: следующее
-                continue
         # все зеркала молчат: пусто, но недолго (через минуту попробуем снова)
         self._cache[key] = (now + 60, [])
         return []

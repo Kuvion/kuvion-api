@@ -338,6 +338,19 @@ async def sources(db: DbDep):
 
 # ---------- агрегатор Kinobox ----------
 
+async def _title_ext_ids(db, title_id: int) -> dict[str, str]:
+    """Внешние ID тайтла для агрегаторов: kinopoisk / imdb (строками)."""
+    rows = await db.scalars(
+        select(ExternalId).where(
+            ExternalId.title_id == title_id,
+            ExternalId.source.in_(("kinopoisk", "imdb")),
+        )
+    )
+    ext = {e.source: str(e.value).strip() for e in rows}
+    ext = {k: v for k, v in ext.items() if v}
+    return ext
+
+
 async def _kinobox_players(db, title_id: int) -> list[dict]:
     """Плееры тайтла из Kinobox: по ID Кинопоиска, при его отсутствии — IMDb.
 
@@ -346,13 +359,7 @@ async def _kinobox_players(db, title_id: int) -> list[dict]:
     """
     if not get_settings().kinobox_enabled:
         return []
-    rows = await db.scalars(
-        select(ExternalId).where(
-            ExternalId.title_id == title_id,
-            ExternalId.source.in_(("kinopoisk", "imdb")),
-        )
-    )
-    ext = {e.source: str(e.value).strip() for e in rows}
+    ext = await _title_ext_ids(db, title_id)
     if not ext:
         return []
     provider = get_player_provider("kinobox")
@@ -375,6 +382,10 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
       2. агрегатор Kinobox — по ID Кинопоиска/IMDb отдаёт встроенные
          плееры (Alloha, VeoVeo, Turbo, Collaps, ...) с озвучками;
          каждый — отдельный пункт списка, встраивается своим iframe.
+    В ответе ещё extIds (kinopoisk/imdb) и метка kb у агрегаторных
+    источников: если сервер не смог собрать список Kinobox (зеркала
+    молчат с сети сервера), фронт по этим данным ходит к зеркалам
+    НАПРЯМУЮ из браузера — как в старой версии сайта.
     Anilibria (kind=hls): ссылка в title_players одна на весь релиз
     (season=NULL, url = id/alias релиза) — карту серий берём у самого
     релиза: seasons + episodes {сезон: число серий} (кэш 10 мин),
@@ -415,6 +426,7 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
             "fallback": False, "hue": (by_src.get(sid) or {}).get("hue"),
             "caps": {"seasons": False, "eps": False, "voice": bool(voices)},
             "seasons": set(), "voices": set(voices),
+            "kb": True,   # источник собран агрегатором (для фолбэка фронта)
         }
 
     # порядок — по приоритету из настроек (Alloha → Kodik → …);
@@ -451,7 +463,10 @@ async def title_players(title_id: int, db: DbDep, user: OptionalUser):
             s["seasons"] = sorted(set(s["seasons"]) | {s_num})
             if n_eps > 0:
                 s["episodes"] = {str(s_num): int(n_eps)}
-    return {"items": items}
+    # внешние ID — фронт по ним делает браузерный фолбэк к зеркалам
+    # агрегатора, когда сервер не смог собрать список (все зеркала
+    # молчали с сети сервера, а у тайтла ID Кинопоиска есть)
+    return {"items": items, "extIds": await _title_ext_ids(db, title_id)}
 
 
 class ResolveIn(BaseModel):
