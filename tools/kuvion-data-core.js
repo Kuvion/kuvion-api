@@ -267,6 +267,47 @@ return {
 
 
 /* ======================================================================
+   ОДНОРАЗОВАЯ ЧИСТКА: демо-подборки макета
+   Раньше слой данных сеял в localStorage «kuvion_colls_v1» стартовые
+   демо-подборки (четыре от danil + подборки демо-пользователей) —
+   бэкенд их больше не отдаёт, но у посетителей со старых версий сайта
+   они остались в хранилище и показываются как реальные. Однократно
+   вычищаем известные демо-id (подборки, созданные самим пользователем,
+   не трогаем) и убираем закладки на демо-подборки из «Моего списка»
+   (kuvion_collsaved_v1). Флаг kuvion_colls_purge_demo_v1 не даёт
+   чистке срабатывать на каждой загрузке.
+   ====================================================================== */
+(function(){
+  var DEMO_COLL_IDS={
+    'c-thrillers':1,'c-ten':1,'c-ghibli':1,'c-time':1,      /* seed: danil */
+    'c-horror':1,'c-space':1,'c-punch':1,'c-noir':1,        /* demo: kira, vega, tsuki, mirror */
+    'c-cozy':1,'c-detective':1                              /* demo: yuki, coldcase */
+  };
+  var FLAG='kuvion_colls_purge_demo_v1';
+  try{
+    if(localStorage.getItem(FLAG))return;
+    var raw=localStorage.getItem('kuvion_colls_v1');
+    if(raw){
+      var list=JSON.parse(raw);
+      if(Array.isArray(list)){
+        var clean=list.filter(function(c){return c&&!DEMO_COLL_IDS[c.id];});
+        if(clean.length!==list.length)localStorage.setItem('kuvion_colls_v1',JSON.stringify(clean));
+      }
+    }
+    var rawS=localStorage.getItem('kuvion_collsaved_v1');
+    if(rawS){
+      var saved=JSON.parse(rawS);
+      if(Array.isArray(saved)){
+        var cleanS=saved.filter(function(s){return s&&!DEMO_COLL_IDS[s.id];});
+        if(cleanS.length!==saved.length)localStorage.setItem('kuvion_collsaved_v1',JSON.stringify(cleanS));
+      }
+    }
+    localStorage.setItem(FLAG,'1');
+  }catch(e){}
+})();
+
+
+/* ======================================================================
    ПУСТАЯ БАЗА (демо-данных больше нет)
    Все данные сайт берёт из бэкенда (пространства /api/v1/spaces/*).
    Ниже — ПУСТЫЕ скелеты пространств той же формы, что и живые ответы:
