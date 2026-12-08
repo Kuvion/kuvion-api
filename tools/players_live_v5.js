@@ -1,12 +1,13 @@
-/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v7) ----------
+/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v8) ----------
    В live-режиме плеер перестаёт быть демо-макетом:
    • список источников — GET /api/v1/titles/{id}/players (без входа);
    • ссылка на поток — POST /api/v1/players/resolve;
-   • правило владельца: ВСЕ плееры — внешний iframe (kind=iframe),
-     и Kinobox (kind=kinobox — грузит kinobox.js и ищет по ID
-     Кинопоиска), и ТОЛЬКО Anilibria (kind=hls) играет в собственном
-     плеере сайта: <video> без браузерных контролов + hls.js,
-     управляют наши полоса/кнопки/громкость (мост LIVE_VID);
+   • правило владельца (v8): ТОЛЬКО собственный плеер сайта. В списке
+     источников остаются только HLS-потоки (kind=hls — сейчас это
+     Anilibria): <video> без браузерных контролов + hls.js, управляют
+     наши полоса/кнопки/громкость (мост LIVE_VID). Внешние встройки
+     (kind=iframe — Alloha/Veoveo/Collaps/Turbo…, kind=kinobox) и
+     браузерный фолбэк агрегатора удалены — это были макетные встройки;
    • трейлер — если у тайтла есть tp.trailer (YouTube) — настоящий,
      если нет — кнопка «Трейлер» скрывается.
    v4 (фикс «Поток недоступен»): canPlayType врёт («maybe», а MPEG-TS
@@ -35,33 +36,15 @@
      переживают перезагрузку страницы;
    • F — фуллскрин работает и без фокуса на плеере (e.code — та же
      клавиша на любой раскладке).
-   v6 (фикс «иногда нет плееров, хотя ID Кинопоиска есть»):
-   • БРАУЗЕРНЫЙ ФОЛБЭК АГРЕГАТОРА: сервер собирает список Kinobox со
-     своей сети, а зеркала (за Cloudflare) рвут часть соединений —
-     половина тайтлов приезжала без плееров, хотя у агрегатора они
-     есть (старая версия сайта через kinobox.js в браузере видела их
-     всегда). Теперь, если агрегаторные источники не приехали или
-     список пуст, а у тайтла есть ID Кинопоиска/IMDb (extIds в ответе
-     /players · tp.kp в карточке · внешний запрос /titles/{id} для
-     старого бэкенда), браузер сам опрашивает зеркала агрегатора
-     (CORS открыт) и достраивает список; URL выбранных источников и
-     озвучек берутся прямо из ответа — POST /players/resolve для них
-     не нужен.
-   v7 (фикс «Загружаем плееры…» навсегда у фолбэк-тайтлов):
-   • ОВЕРЛЕЙ ЗАГРУЗКИ: liveEmbedIframe/liveKinobox не снимали
-     is-loading — iframe плеера встраивался, но плашка «Загружаем
-     плееры…» оставалась поверх него навсегда. Теперь is-loading
-     снимает liveClearStage() (его вызывают все ветки показа: iframe,
-     kinobox, видео, заглушка);
-   • ФОЛБЭК БЕЗ ЗАВИСАНИЙ: зеркала опрашиваются ПАРАЛЛЕЛЬНО (раньше —
-     цепочкой, и повисшее ПЕРВОЕ зеркало подвешивало весь список; с
-     части сетей недоступен именно первый — fbphdplay.top), у каждого
-     таймаут 7с (AbortController); побеждает первый НЕПУСТОЙ ответ —
-     пустой ответ одного зеркала не должен перекрывать плееры,
-     которые отдало другое; потолок ожидания — 7с, затем заглушка;
-   • ТАЙМАУТ НА ПЕРВИЧНЫЙ /players — 25с (гонка): пока сервер на
-     холодном кэше опрашивает молчащие зеркала, браузер не ждёт его
-     вечно — уходит в браузерный фолбэк по ID тайтла. */
+   v8 (только собственный плеер — решение владельца):
+   • ВНЕШНИЕ ВСТРОЙКИ УДАЛЕНЫ: liveKinobox, ветки kind=iframe и
+     браузерный фолбэк агрегатора (зеркала Kinobox из браузера, v6/v7)
+     вырезаны. Список источников фильтруется по kind=hls: остаётся
+     Anilibria в собственном плеере; у тайтла без HLS-источника —
+     честная заглушка «нет плеера». Трейлер (YouTube/mp4) — как был;
+   • ТАЙМАУТ НА ПЕРВИЧНЫЙ /players — 25с (гонка): сервер на холодном
+     кэше может отвечать медленно — дольше не ждём, показываем
+     заглушку. */
 (function(){
   if(KuvionData.mode!=='live')return;
   if(!TP||!TP.id)return;
@@ -90,35 +73,6 @@
   var liveRecoverN=0,liveRecoverT=0;
   var VOL_KEY='kuvion_vol_v1';
   var pvFillDemo=pvFill;   /* базовое заполнение превью (перед wideList) */
-
-  /* v6: браузерный фолбэк Kinobox — как в старой версии сайта.
-     Сервер собирает список плееров агрегатора со своей сети, но
-     зеркала (за Cloudflare) периодически рвут часть соединений — тогда
-     список приходит пустым, хотя ID Кинопоиска у тайтла есть и у
-     агрегатора плееры есть. Тогда браузер сам спрашивает зеркала
-     (CORS у API открыт), а URL выбранных источников/озвучек уже
-     в его руках — POST /players/resolve для них не нужен.
-     v7: зеркала опрашиваются ПАРАЛЛЕЛЬНО, у каждого таймаут 7с —
-     повисшее зеркало (в т.ч. первое по списку) больше не подвешивает
-     список; побеждает первый непустой ответ. */
-  var KB_MIRRORS=['https://fbphdplay.top','https://api.kinobox.tv','https://kinobox.tube'];
-  var KB_FETCH_TIMEOUT=7000;   /* мс на одно зеркало браузерного фолбэка */
-  var KB_DIRECT={};   /* srcId -> {iframeUrl, translations[]} из браузера */
-
-  function KB_DIRECT_URL(src){
-    /* URL источника с учётом выбранной озвучки (перевода агрегатора) */
-    var rec=KB_DIRECT[src.id];
-    if(!rec)return '';
-    var url=rec.iframeUrl||'';
-    if(src.caps&&src.caps.voice&&VW.voice&&rec.translations){
-      for(var i=0;i<rec.translations.length;i++){
-        if(rec.translations[i].name===VW.voice){
-          url=rec.translations[i].iframeUrl;break;
-        }
-      }
-    }
-    return url;
-  }
 
   /* ---------- громкость: уровень и мьют переживают перезагрузку ----------
      Раньше после каждой перезагрузки страницы — 55% и мьют; теперь
@@ -278,10 +232,8 @@
     }
     if(liveHlsInst){try{liveHlsInst.destroy();}catch(_){ }liveHlsInst=null;}
     stage.classList.remove('is-live-embed','is-live-hls','is-live-empty');
-    /* v7: оверлей «Загружаем плееры…» уходит вместе с очисткой сцены.
-       liveEmbedIframe/liveKinobox (ветки браузерного фолбэка и kind=
-       kinobox) не снимали is-loading сами — iframe плеера оставался
-       накрыт плашкой загрузки навсегда. */
+    /* оверлей «Загружаем плееры…» уходит вместе с очисткой сцены:
+       любая ветка показа (видео, трейлер, заглушка) начинает с неё */
     stage.classList.remove('is-loading');
   }
 
@@ -402,42 +354,6 @@
     }
   }
 
-  /* Kinobox: скрипт kinobox.js ищет балансировшки по ID Кинопоиска */
-  function liveKinobox(kpId){
-    liveClearStage();
-    var d=document.createElement('div');
-    d.className='pl-live-iframe';
-    d.id='kinobox-root';
-    stage.appendChild(d);
-    stage.classList.add('is-embed','is-live-embed');
-    var boot=function(){
-      if(!window.kinobox){toast('Kinobox не загрузился');return;}
-      try{
-        window.kinobox('#kinobox-root',{
-          baseUrl:'https://fbphdplay.top/',
-          search:{kinopoisk:kpId}
-        });
-      }catch(_){toast('Ошибка Kinobox');}
-    };
-    if(window.kinobox){boot();return;}
-    var s=document.getElementById('kinobox-script');
-    if(s){
-      var t0=Date.now();
-      (function wait(){
-        if(window.kinobox){boot();return;}
-        if(Date.now()-t0>15000){toast('Таймаут загрузки Kinobox');return;}
-        setTimeout(wait,200);
-      })();
-      return;
-    }
-    s=document.createElement('script');
-    s.id='kinobox-script';
-    s.src='https://fbphdplay.top/kinobox.js';
-    s.onload=function(){liveLoadedScripts['kinobox']=1;boot();};
-    s.onerror=function(){toast('Не удалось загрузить Kinobox');};
-    document.head.appendChild(s);
-  }
-
   /* трейлер: настоящий, если у тайтла есть ссылка (YouTube/видео) */
   function liveTrailerUrl(u){
     if(!u||typeof u!=='string')return null;
@@ -461,14 +377,14 @@
     if(!cap.eps){
       $('#plEpsWrap').classList.add('hidden');
       notice.classList.remove('hidden');
-      $('#plNoticeText').innerHTML='Мы не управляем <b>'+((src||{}).name)+'</b> и не знаем его серий: '
-        +'сезоны, серии и озвучку переключайте в панели самого плеера.';
+      $('#plNoticeText').innerHTML='У источника <b>'+((src||{}).name)+'</b> нет карты серий — '
+        +'плеер запустит доступный поток.';
       return;
     }
     if(!cap.voice){
       notice.classList.remove('hidden');
       $('#plNoticeText').innerHTML='Список озвучек <b>'+((src||{}).name)+'</b> не отдаёт — '
-        +'дорожку выбирайте в панели самого плеера.';
+        +'играет дорожка источника по умолчанию.';
     }else notice.classList.add('hidden');
     var list=srcSeasonList(VW.src);
     var s=null;
@@ -497,8 +413,8 @@
       var pb0=$('#plPrev');
       if(pb0)pb0.classList.add('hidden');
       $('#plNotice').classList.remove('hidden');
-      $('#plNoticeText').innerHTML='Плееры для этого тайтла <b>пока не найдены</b>. '+
-        'Если у источника они появятся — обнови страницу позже.';
+      $('#plNoticeText').innerHTML='Для этого тайтла <b>пока нет плеера</b> — '
+        +'HLS-источника (Anilibria) не найдено. Появится — обновите страницу.';
       return;
     }
     stage.classList.remove('is-live-empty');
@@ -525,19 +441,7 @@
     }else{
       $('#plEpsWrap').classList.add('hidden');
       $('#plNotice').classList.remove('hidden');
-      $('#plNoticeText').innerHTML='Сезоны, серии и озвучку переключайте <b>в панели самого плеера</b> «'+src.name+'».';
-    }
-    if(KB_DIRECT[src.id]){
-      /* v6: источник получен браузером напрямую из агрегатора — URL уже
-         здесь (с учётом выбранной озвучки), POST /players/resolve не
-         нужен: сервер про этот список не знает */
-      var kbUrl=KB_DIRECT_URL(src);
-      if(!kbUrl){toast('У источника «'+src.name+'» нет ссылки');return;}
-      PLQ.items=['Авто','2160p','1080p','720p','480p'];
-      PLQ.cur='Авто';
-      $('#plQ').textContent=PLQ.cur;
-      liveEmbedIframe(kbUrl);
-      return;
+      $('#plNoticeText').innerHTML='У источника <b>'+src.name+'</b> нет карты серий — плеер запустит доступный поток.';
     }
     stage.classList.add('is-loading');
     $('#plLoadText').textContent='Загружаем поток «'+src.name+'»…';
@@ -558,12 +462,11 @@
         $('#plQ').textContent=PLQ.cur;
         liveNativeVideo(r.url);
       }else{
-        /* внешний iframe / kinobox — качество и озвучки у них свои */
-        PLQ.items=['Авто','2160p','1080p','720p','480p'];
-        PLQ.cur='Авто';
-        $('#plQ').textContent=PLQ.cur;
-        if(r.kind==='kinobox'&&r.kinopoisk_id)liveKinobox(r.kinopoisk_id);
-        else liveEmbedIframe(r.url);
+        /* внешние встройки (iframe/kinobox) удалены — остаётся только
+           собственный плеер; не-HLS ответ трактуем как «нет потока» */
+        liveClearStage();
+        stage.classList.add('is-live-empty');
+        toast('У источника «'+src.name+'» нет потока для нашего плеера');
       }
     }).catch(function(e){
       stage.classList.remove('is-loading');
@@ -573,13 +476,10 @@
     });
   }
 
-  /* выбор качества в живом режиме: реально работает у Anilibria (HLS),
-     у внешних iframe качество переключает сам плеер источника */
+  /* выбор качества: реально переключает поток нашего плеера (HLS);
+     пока видео не создано (загрузка/заглушка/трейлер) — тихо выходим */
   LIVE_QUALITY_FN=function(v){
-    if(!LIVE_VID){
-      toast('Качество переключает сам плеер источника');
-      return;
-    }
+    if(!LIVE_VID)return;
     var q={'Авто':'hd','1080p':'fhd','720p':'hd','480p':'sd'}[v]||'hd';
     if(q===LIVE_Q)return;
     LIVE_Q=q;
@@ -666,9 +566,6 @@
     }
     toast('Это первая доступная серия');
   }
-  /* «Лаборатория» больше не рулит набором плееров — он приходит с бэкенда */
-  setSrcPool=function(m){toast('Набор плееров этого тайтла приходит с бэкенда');};
-  setSrcMethod=function(m){toast('Метод встраивания выбирается автоматически');};
 
   /* ---------- клавиатура: F — фуллскрин, N/P — серии ----------
      Работают и без фокуса на плеере; e.code — физическая клавиша,
@@ -774,128 +671,20 @@
     liveApply();
   }
 
-  /* ID Кинопоиска/IMDb: из ответа /players (extIds — новый бэкенд),
-     из карточки тайтла (tp.kp — новый бэкенд) или запросом карточки
-     (старый бэкенд, /titles/{id} всегда отдавал externalIds) */
-  function kbResolveIds(res){
-    var ext=(res&&res.extIds)||{};
-    var kp=ext.kinopoisk||(TP&&TP.kp)||'',imdb=ext.imdb||(TP&&TP.imdb)||'';
-    if(kp||imdb)return Promise.resolve({kp:kp,imdb:imdb});
-    return KuvionData.request('/api/v1/titles/'+encodeURIComponent(TP.id))
-      .then(function(full){
-        var e2=(full&&full.externalIds)||{};
-        return {kp:e2.kp||'',imdb:e2.imdb||''};
-      }).catch(function(){return {kp:'',imdb:''};});
-  }
-
-  /* Плееры агрегатора из браузера (v7): зеркала — ПАРАЛЛЕЛЬНО, у каждого
-     таймаут KB_FETCH_TIMEOUT (повисшее зеркало, каким бы оно ни было
-     по списку, не подвешивает список); без плеера (пустой iframeUrl) —
-     отбрасываем, как это делает бэкенд. Побеждает первый НЕПУСТОЙ ответ
-     в порядке зеркал: пустой ответ одного зеркала (возможно, мягкий
-     рейт-лимит) не должен перекрывать плееры, отданные другим. */
-  function kbFetchDirect(kp,imdb){
-    var q=kp?('kinopoisk='+encodeURIComponent(kp)):('imdb='+encodeURIComponent(imdb));
-    function kbParse(data){
-      var rows=(data&&data.data)||[],out=[];
-      for(var i=0;i<rows.length;i++){
-        var row=rows[i]||{};
-        var url=(row.iframeUrl||'').trim(),type=(row.type||'').trim();
-        if(!url||!type)continue;
-        var trs=[];
-        (row.translations||[]).forEach(function(t){
-          var tu=((t&&t.iframeUrl)||'').trim(),tn=((t&&t.name)||'').trim();
-          if(tu&&tn)trs.push({name:tn,iframeUrl:tu});
-        });
-        out.push({type:type,iframeUrl:url,translations:trs});
-      }
-      return out;
-    }
-    function kbOne(base){
-      return new Promise(function(resolve,reject){
-        var ac=(typeof AbortController!=='undefined')?new AbortController():null;
-        var t=setTimeout(function(){
-          try{ac&&ac.abort();}catch(_){}
-          reject(new Error('таймаут '+base));
-        },KB_FETCH_TIMEOUT);
-        fetch(base+'/api/players?'+q,ac?{signal:ac.signal}:undefined)
-          .then(function(r){
-            if(!r.ok)throw new Error('HTTP '+r.status);
-            return r.json();
-          })
-          .then(function(data){clearTimeout(t);resolve(kbParse(data));},
-                function(e){clearTimeout(t);reject(e);});
-      });
-    }
-    return Promise.all(KB_MIRRORS.map(function(m){
-      /* отказ зеркала — null: не должен рвать Promise.all, непустые
-         ищем после того, как все завершились (≤ таймаута) */
-      return kbOne(m).then(function(rows){return rows;},function(){return null;});
-    })).then(function(results){
-      var empty=null;
-      for(var i=0;i<results.length;i++){
-        if(results[i]&&results[i].length)return results[i];
-        if(results[i])empty=results[i];
-      }
-      if(empty!==null)return empty;   /* живые зеркала плееров не имеют
-                                         — честное «нет тайтла» */
-      throw new Error('зеркала агрегатора недоступны из браузера');
-    });
-  }
-
-  /* Браузерный список агрегатора: одноимённые серверные пункты
-     заменяются (ссылки агрегатора свежее), озвучки — в дропдаун */
-  function kbMerge(rows){
-    var byId={};
-    rows.forEach(function(r){byId[r.type.toLowerCase()]=r;});
-    liveItems=liveItems.filter(function(it){return !byId[it.id];});
-    rows.forEach(function(r){
-      var sid=r.type.toLowerCase();
-      KB_DIRECT[sid]=r;
-      var voices=r.translations.map(function(t){return t.name;});
-      liveItems.push({id:sid,name:r.type,native:false,kind:'iframe',
-        fallback:false,hue:null,kb:true,
-        caps:{seasons:false,eps:false,voice:voices.length>0},
-        seasons:[],voices:voices,episodes:{}});
-    });
-  }
-
-  /* Запустить фолбэк, если он уместен. Возвращает true, если список
-     будет достроен асинхронно (liveFinish придёт позже) */
-  function kbTryFallback(res){
-    var hasKb=liveItems.some(function(it){return it.kb;});
-    if(liveItems.length&&hasKb)return false;   /* сервер уже собрал */
-    kbResolveIds(res).then(function(ids){
-      if(!ids.kp&&!ids.imdb){liveFinish();return;}
-      kbFetchDirect(ids.kp||null,ids.imdb||null).then(function(rows){
-        if(rows.length)kbMerge(rows);
-        else console.info('[kuvion-live] у агрегатора нет плееров для этого тайтла');
-        liveFinish();
-      }).catch(function(){
-        console.warn('[kuvion-live] зеркала агрегатора недоступны и из браузера');
-        liveFinish();
-      });
-    });
-    return true;
-  }
-
-  /* v7: гонка с таймаутом — сервер на холодном кэше опрашивает зеркала
-     агрегатора (медленно, если они молчат); дольше 25с не ждём —
-     уходим в браузерный фолбэк по ID тайтла, список сервера, если и
-     приедет позже, уже не нужен */
+  /* гонка с таймаутом: сервер на холодном кэше может отвечать медленно —
+     дольше 25с не ждём, показываем честную заглушку */
   Promise.race([
     KuvionData.api.players(TP.id),
     new Promise(function(_,rej){setTimeout(function(){rej(new Error('таймаут ответа /players'));},25000);})
   ]).then(function(res){
-    liveItems=((res&&res.items)||[]).filter(x=>x&&x.id);
-    if(kbTryFallback(res))return;
+    /* v8: остаёмся только на HLS-источниках (сейчас Anilibria) — они
+       играют в собственном плеере сайта; внешние iframe/kinobox-встройки
+       удалены по решению владельца */
+    liveItems=((res&&res.items)||[]).filter(x=>x&&x.id&&x.kind==='hls');
     liveFinish();
   }).catch(function(e){
-    /* API недоступен/ошибка/таймаут — пробуем браузерный фолбэк по ID
-       Кинопоиска; если и он не выйдет — честная заглушка, а не макет */
     console.warn('[kuvion-live] плееры: '+(e&&e.message||'ошибка'));
     liveItems=[];
-    if(kbTryFallback(null))return;
     liveReady=true;
     liveApply();
   });

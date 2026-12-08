@@ -35,6 +35,14 @@ v7 (фикс «Загружаем плееры…» навсегда у фолб
     не подвешивает список);
   • первичный /players — гонка с таймаутом 25с: не ждём сервер,
     опрашивающий молчащие зеркала на холодном кэше.
+
+v8 (только собственный плеер — решение владельца):
+  • внешние встройки удалены: liveKinobox, ветки kind=iframe и
+    браузерный фолбэк агрегатора (v6/v7) вырезаны; список источников
+    фильтруется по kind=hls — остаётся Anilibria в собственном
+    плеере; у тайтла без HLS-источника — честная заглушка;
+  • трейлер (YouTube/mp4) — как был: liveEmbedIframe остаётся только
+    для него; качество переключает только живой поток (LIVE_VID).
 """
 import re
 from pathlib import Path
@@ -49,13 +57,14 @@ PLAYERS_LIVE_V4_MARKER = "KVUION-LIVE: живые плееры и трейлер
 PLAYERS_LIVE_V5_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v5)"
 PLAYERS_LIVE_V6_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v6)"
 PLAYERS_LIVE_V7_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v7)"
+PLAYERS_LIVE_V8_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v8)"
 
 # v5: канонический JS-блок живёт в tools/players_live_v5.js —
 # правится как обычный JS-файл, здесь только загружается
 TITLE_PLAYERS_LIVE = (Path(__file__).resolve().parent / "players_live_v5.js")\
     .read_text(encoding="utf-8")
-assert PLAYERS_LIVE_V7_MARKER in TITLE_PLAYERS_LIVE, \
-    "players_live_v5.js: не найден маркер v7"
+assert PLAYERS_LIVE_V8_MARKER in TITLE_PLAYERS_LIVE, \
+    "players_live_v5.js: не найден маркер v8"
 
 
 
