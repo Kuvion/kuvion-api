@@ -1,4 +1,4 @@
-/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v6) ----------
+/* ---------- KVUION-LIVE: живые плееры и трейлер из бэкенда (v7) ----------
    В live-режиме плеер перестаёт быть демо-макетом:
    • список источников — GET /api/v1/titles/{id}/players (без входа);
    • ссылка на поток — POST /api/v1/players/resolve;
@@ -46,7 +46,22 @@
      старого бэкенда), браузер сам опрашивает зеркала агрегатора
      (CORS открыт) и достраивает список; URL выбранных источников и
      озвучек берутся прямо из ответа — POST /players/resolve для них
-     не нужен. */
+     не нужен.
+   v7 (фикс «Загружаем плееры…» навсегда у фолбэк-тайтлов):
+   • ОВЕРЛЕЙ ЗАГРУЗКИ: liveEmbedIframe/liveKinobox не снимали
+     is-loading — iframe плеера встраивался, но плашка «Загружаем
+     плееры…» оставалась поверх него навсегда. Теперь is-loading
+     снимает liveClearStage() (его вызывают все ветки показа: iframe,
+     kinobox, видео, заглушка);
+   • ФОЛБЭК БЕЗ ЗАВИСАНИЙ: зеркала опрашиваются ПАРАЛЛЕЛЬНО (раньше —
+     цепочкой, и повисшее ПЕРВОЕ зеркало подвешивало весь список; с
+     части сетей недоступен именно первый — fbphdplay.top), у каждого
+     таймаут 7с (AbortController); побеждает первый НЕПУСТОЙ ответ —
+     пустой ответ одного зеркала не должен перекрывать плееры,
+     которые отдало другое; потолок ожидания — 7с, затем заглушка;
+   • ТАЙМАУТ НА ПЕРВИЧНЫЙ /players — 25с (гонка): пока сервер на
+     холодном кэше опрашивает молчащие зеркала, браузер не ждёт его
+     вечно — уходит в браузерный фолбэк по ID тайтла. */
 (function(){
   if(KuvionData.mode!=='live')return;
   if(!TP||!TP.id)return;
@@ -82,8 +97,12 @@
      список приходит пустым, хотя ID Кинопоиска у тайтла есть и у
      агрегатора плееры есть. Тогда браузер сам спрашивает зеркала
      (CORS у API открыт), а URL выбранных источников/озвучек уже
-     в его руках — POST /players/resolve для них не нужен. */
+     в его руках — POST /players/resolve для них не нужен.
+     v7: зеркала опрашиваются ПАРАЛЛЕЛЬНО, у каждого таймаут 7с —
+     повисшее зеркало (в т.ч. первое по списку) больше не подвешивает
+     список; побеждает первый непустой ответ. */
   var KB_MIRRORS=['https://fbphdplay.top','https://api.kinobox.tv','https://kinobox.tube'];
+  var KB_FETCH_TIMEOUT=7000;   /* мс на одно зеркало браузерного фолбэка */
   var KB_DIRECT={};   /* srcId -> {iframeUrl, translations[]} из браузера */
 
   function KB_DIRECT_URL(src){
@@ -259,6 +278,11 @@
     }
     if(liveHlsInst){try{liveHlsInst.destroy();}catch(_){ }liveHlsInst=null;}
     stage.classList.remove('is-live-embed','is-live-hls','is-live-empty');
+    /* v7: оверлей «Загружаем плееры…» уходит вместе с очисткой сцены.
+       liveEmbedIframe/liveKinobox (ветки браузерного фолбэка и kind=
+       kinobox) не снимали is-loading сами — iframe плеера оставался
+       накрыт плашкой загрузки навсегда. */
+    stage.classList.remove('is-loading');
   }
 
   function liveEmbedIframe(url){
@@ -764,21 +788,15 @@
       }).catch(function(){return {kp:'',imdb:''};});
   }
 
-  /* Плееры агрегатора из браузера: зеркала по очереди, первый удачный
-     ответ выигрывает; без плеера (пустой iframeUrl) — отбрасываем,
-     как это делает бэкенд */
+  /* Плееры агрегатора из браузера (v7): зеркала — ПАРАЛЛЕЛЬНО, у каждого
+     таймаут KB_FETCH_TIMEOUT (повисшее зеркало, каким бы оно ни было
+     по списку, не подвешивает список); без плеера (пустой iframeUrl) —
+     отбрасываем, как это делает бэкенд. Побеждает первый НЕПУСТОЙ ответ
+     в порядке зеркал: пустой ответ одного зеркала (возможно, мягкий
+     рейт-лимит) не должен перекрывать плееры, отданные другим. */
   function kbFetchDirect(kp,imdb){
     var q=kp?('kinopoisk='+encodeURIComponent(kp)):('imdb='+encodeURIComponent(imdb));
-    var chain=Promise.reject(new Error('нет зеркал'));
-    KB_MIRRORS.forEach(function(base){
-      chain=chain.catch(function(){
-        return fetch(base+'/api/players?'+q).then(function(r){
-          if(!r.ok)throw new Error('HTTP '+r.status);
-          return r.json();
-        });
-      });
-    });
-    return chain.then(function(data){
+    function kbParse(data){
       var rows=(data&&data.data)||[],out=[];
       for(var i=0;i<rows.length;i++){
         var row=rows[i]||{};
@@ -792,6 +810,36 @@
         out.push({type:type,iframeUrl:url,translations:trs});
       }
       return out;
+    }
+    function kbOne(base){
+      return new Promise(function(resolve,reject){
+        var ac=(typeof AbortController!=='undefined')?new AbortController():null;
+        var t=setTimeout(function(){
+          try{ac&&ac.abort();}catch(_){}
+          reject(new Error('таймаут '+base));
+        },KB_FETCH_TIMEOUT);
+        fetch(base+'/api/players?'+q,ac?{signal:ac.signal}:undefined)
+          .then(function(r){
+            if(!r.ok)throw new Error('HTTP '+r.status);
+            return r.json();
+          })
+          .then(function(data){clearTimeout(t);resolve(kbParse(data));},
+                function(e){clearTimeout(t);reject(e);});
+      });
+    }
+    return Promise.all(KB_MIRRORS.map(function(m){
+      /* отказ зеркала — null: не должен рвать Promise.all, непустые
+         ищем после того, как все завершились (≤ таймаута) */
+      return kbOne(m).then(function(rows){return rows;},function(){return null;});
+    })).then(function(results){
+      var empty=null;
+      for(var i=0;i<results.length;i++){
+        if(results[i]&&results[i].length)return results[i];
+        if(results[i])empty=results[i];
+      }
+      if(empty!==null)return empty;   /* живые зеркала плееров не имеют
+                                         — честное «нет тайтла» */
+      throw new Error('зеркала агрегатора недоступны из браузера');
     });
   }
 
@@ -831,13 +879,20 @@
     return true;
   }
 
-  KuvionData.api.players(TP.id).then(function(res){
+  /* v7: гонка с таймаутом — сервер на холодном кэше опрашивает зеркала
+     агрегатора (медленно, если они молчат); дольше 25с не ждём —
+     уходим в браузерный фолбэк по ID тайтла, список сервера, если и
+     приедет позже, уже не нужен */
+  Promise.race([
+    KuvionData.api.players(TP.id),
+    new Promise(function(_,rej){setTimeout(function(){rej(new Error('таймаут ответа /players'));},25000);})
+  ]).then(function(res){
     liveItems=((res&&res.items)||[]).filter(x=>x&&x.id);
     if(kbTryFallback(res))return;
     liveFinish();
   }).catch(function(e){
-    /* API недоступен/ошибка — пробуем браузерный фолбэк по ID Кинопоиска;
-       если и он не выйдет — честная заглушка, а не возврат к макету */
+    /* API недоступен/ошибка/таймаут — пробуем браузерный фолбэк по ID
+       Кинопоиска; если и он не выйдет — честная заглушка, а не макет */
     console.warn('[kuvion-live] плееры: '+(e&&e.message||'ошибка'));
     liveItems=[];
     if(kbTryFallback(null))return;

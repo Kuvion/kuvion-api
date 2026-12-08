@@ -24,6 +24,17 @@ v5 (полноценный плеер, макеты удалены):
   • перемотка таймлайном не ломает звук (пауза на драге, seek по
     событию seeked), фатальные ошибки hls.js — recovery-пересборкой;
   • громкость запоминается (kuvion_vol_v1); F — фуллскрин без фокуса.
+
+v7 (фикс «Загружаем плееры…» навсегда у фолбэк-тайтлов):
+  • liveClearStage() снимает is-loading: ветки liveEmbedIframe/
+    liveKinobox (браузерный фолбэк агрегатора) не снимали оверлей
+    сами — iframe плеера встраивался, но плашка загрузки оставалась
+    поверх него навсегда;
+  • зеркала браузерного фолбэка — параллельно, таймаут 7с на зеркало,
+    побеждает первый непустой ответ (повисшее первое зеркало больше
+    не подвешивает список);
+  • первичный /players — гонка с таймаутом 25с: не ждём сервер,
+    опрашивающий молчащие зеркала на холодном кэше.
 """
 import re
 from pathlib import Path
@@ -37,13 +48,14 @@ PLAYERS_LIVE_V3_MARKER = "KVUION-LIVE: живые плееры и трейлер
 PLAYERS_LIVE_V4_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v4)"
 PLAYERS_LIVE_V5_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v5)"
 PLAYERS_LIVE_V6_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v6)"
+PLAYERS_LIVE_V7_MARKER = "KVUION-LIVE: живые плееры и трейлер из бэкенда (v7)"
 
 # v5: канонический JS-блок живёт в tools/players_live_v5.js —
 # правится как обычный JS-файл, здесь только загружается
 TITLE_PLAYERS_LIVE = (Path(__file__).resolve().parent / "players_live_v5.js")\
     .read_text(encoding="utf-8")
-assert PLAYERS_LIVE_V6_MARKER in TITLE_PLAYERS_LIVE, \
-    "players_live_v5.js: не найден маркер v6"
+assert PLAYERS_LIVE_V7_MARKER in TITLE_PLAYERS_LIVE, \
+    "players_live_v5.js: не найден маркер v7"
 
 
 

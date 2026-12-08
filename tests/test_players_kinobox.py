@@ -136,3 +136,74 @@ def test_players_kinobox_fallback_data():
     asyncio.run(dispose())
     if os.path.exists("test-smoke.db"):
         os.remove("test-smoke.db")
+
+
+def test_kinobox_provider_parallel_mirrors():
+    """v7: зеркала опрашиваются ПАРАЛЛЕЛЬНО, побеждает первый непустой
+    ответ — пустой ответ одного зеркала не перекрывает плееры другого.
+    Сеть не нужна: _fetch подменяется фейком."""
+    import time
+
+    from app.providers.kinobox import KinoboxProvider
+
+    mirrors = ["https://m1.example", "https://m2.example", "https://m3.example"]
+
+    async def run():
+        # --- m1 пуст (медленно), m2 отдаёт плееры, m3 недоступен ---
+        p = KinoboxProvider()
+        calls: list[str] = []
+
+        async def fake_fetch(base, params):
+            calls.append(base)
+            if base == mirrors[0]:
+                await asyncio.sleep(0.05)
+                return []                      # пустой ответ живого зеркала
+            if base == mirrors[1]:
+                await asyncio.sleep(0.02)
+                return [{"type": "Alloha", "iframeUrl": "https://x",
+                         "translations": []}]
+            raise RuntimeError("зеркало молчит")
+
+        p._fetch = fake_fetch
+        p._mirrors = lambda cfg: list(mirrors)
+        out = await p.players_for(kinopoisk="123")
+        assert [r["type"] for r in out] == ["Alloha"], out
+        assert sorted(calls) == sorted(mirrors)  # опрошены ВСЕ зеркала
+
+        # непустой список закэшен — повторный вызов без сети
+        async def no_fetch(base, params):
+            raise AssertionError("не должно быть запроса — кэш")
+
+        p._fetch = no_fetch
+        assert await p.players_for(kinopoisk="123") == out
+
+        # --- все зеркала молчат → пустой список, не исключение,
+        #     короткий кэш 60с (правда неизвестна — перепроверим) ---
+        q = KinoboxProvider()
+
+        async def dead_fetch(base, params):
+            raise RuntimeError("down")
+
+        q._fetch = dead_fetch
+        q._mirrors = lambda cfg: list(mirrors)
+        assert await q.players_for(kinopoisk="456") == []
+        ttl_dead = q._cache[("kp", "456")][0] - time.monotonic()
+        assert 40 < ttl_dead < 100, ttl_dead
+
+        # --- все зеркала живы и пусты → честное «нет тайтла», 5 мин ---
+        r = KinoboxProvider()
+
+        async def empty_fetch(base, params):
+            return []
+
+        r._fetch = empty_fetch
+        r._mirrors = lambda cfg: list(mirrors)
+        assert await r.players_for(kinopoisk="789") == []
+        ttl_empty = r._cache[("kp", "789")][0] - time.monotonic()
+        assert 200 < ttl_empty < 400, ttl_empty
+
+        await p.close()
+        await q.close()
+        await r.close()
+
+    asyncio.run(run())

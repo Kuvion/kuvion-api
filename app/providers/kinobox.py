@@ -27,12 +27,17 @@ Collaps, …): каждый встраивается своим iframe и в с�
 iframeUrl, тайтла не имеют и отбрасываются.
 
 Ответы кэшируются в памяти: непустой список — TTL из настроек (30 мин,
-токены в ссылках долгоживущие), ПУСТОЙ успешный ответ — 5 минут
-(«у агрегатора нет тайтла» и мягкий рейт-лимит зеркала неотличимы,
-поэтому пустоту не храним полчаса), полный отказ всех зеркал —
-60 секунд. Каждое зеркало пробуется ДВА раза (transient-сбои Cloudflare
-— часть запросов отваливается по таймауту/челленджу, повтор через
-секунду чаще проходит). Ошибка наружу не идёт — пустой список.
+токены в ссылках долгоживущие), ПУСТОЙ успешный ответ всех живых
+зеркал — 5 минут («у агрегатора нет тайтла» и мягкий рейт-лимит
+зеркала неотличимы, поэтому пустоту не храним полчаса), полный
+отказ/молчание части зеркал — 60 секунд. Зеркала опрашиваются
+ПАРАЛЛЕЛЬНО (v7): последовательный перебор с двумя попытками на
+зеркало мог длиться до ~77с (3 зеркала × 2 попытки × 12с таймаут
+чтения) и подвешивал страницу тайтла на холодном кэше. Теперь
+страница ждёт не дольше одного таймаута зеркала (~12с), побеждает
+первый непустой ответ (в порядке приоритета зеркал) — пустой ответ
+одного зеркала не перекрывает плееры, отданные другим. Ошибка
+наружу не идёт — пустой список.
 """
 import asyncio
 import time
@@ -50,17 +55,13 @@ class KinoboxProvider(Provider):
     # «у агрегатора нет тайтла», и мягкий рейт-лимит зеркала (200 без
     # данных). Полчаса такое не храним — перепроверим через 5 минут.
     EMPTY_TTL = 300.0
-    # попыток на одно зеркало: Cloudflare-зеркала периодически рвут
-    # часть соединений — повтор через паузу обычно проходит
-    MIRROR_ATTEMPTS = 2
-    MIRROR_RETRY_PAUSE = 0.8
+    # своё короткое время ожидания зеркала: плееры нужны быстро,
+    # а молчащий домен не должен подвешивать страницу тайтла
+    mirror_timeout = httpx.Timeout(12.0, connect=4.0)
 
     def __init__(self):
         super().__init__()
         self.limiter = RateLimiter(rps=1)
-        # своё короткое время ожидания зеркала: плееры нужны быстро,
-        # а молчащий домен не должен подвешивать страницу тайтла
-        self.mirror_timeout = httpx.Timeout(12.0, connect=4.0)
         # последнее удачное зеркало — пробуем первым
         self._ok_mirror: str | None = None
         # ключ фильтра → (момент истечения кэша, список плееров)
@@ -123,8 +124,11 @@ class KinoboxProvider(Provider):
                           imdb: str | None = None) -> list[dict]:
         """Плееры тайтла по ID Кинопоиска (или IMDb): только доступные.
 
-        Зеркала перебираются по очереди: первое удачное отвечает и
-        запоминается как приоритетное на следующие запросы.
+        Зеркала опрашиваются ПАРАЛЛЕЛЬНО (v7): побеждает первый
+        непустой ответ в порядке приоритета зеркал; пустой ответ
+        одного зеркала не перекрывает плееры, отданные другим.
+        Раньше зеркала перебирались по очереди с двумя попытками на
+        каждое — до ~77с на холодном кэше, когда все молчат.
         """
         kinopoisk = (kinopoisk or "").strip()
         imdb = (imdb or "").strip()
@@ -141,21 +145,28 @@ class KinoboxProvider(Provider):
             return []
         await self.limiter.wait()
         params = {"kinopoisk": kinopoisk} if kinopoisk else {"imdb": imdb}
-        for base in self._mirrors(cfg):
-            for attempt in range(self.MIRROR_ATTEMPTS):
-                try:
-                    players = await self._fetch(base, params)
-                except Exception:  # noqa: BLE001 — transient-сбой, пробуем ещё раз
-                    if attempt + 1 < self.MIRROR_ATTEMPTS:
-                        await asyncio.sleep(self.MIRROR_RETRY_PAUSE)
-                        continue
-                    break                     # зеркало молчит — следующее
+
+        async def ask(base: str) -> list[dict] | None:
+            try:
+                return await self._fetch(base, params)
+            except Exception:  # noqa: BLE001 — зеркало молчит: не мешаем остальным
+                return None
+
+        mirrors = self._mirrors(cfg)
+        results = await asyncio.gather(*(ask(b) for b in mirrors))
+        for base, players in zip(mirrors, results):
+            if players:
                 self._ok_mirror = base
-                ttl = cfg.kinobox_cache_ttl if players else self.EMPTY_TTL
-                self._cache[key] = (now + ttl, players)
+                self._cache[key] = (now + cfg.kinobox_cache_ttl, players)
                 return players
-        # все зеркала молчат: пусто, но недолго (через минуту попробуем снова)
-        self._cache[key] = (now + 60, [])
+        # непустых нет: если ВСЕ зеркала ответили (пусть пусто) — честное
+        # «у агрегатора нет тайтла», кэшим на 5 минут; если хоть одно
+        # молчало (Cloudflare рвёт соединения) — правда неизвестна,
+        # перепроверим через минуту
+        if mirrors and all(r is not None for r in results):
+            self._cache[key] = (now + self.EMPTY_TTL, [])
+        else:
+            self._cache[key] = (now + 60, [])
         return []
 
     async def close(self):
