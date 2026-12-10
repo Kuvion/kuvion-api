@@ -30,11 +30,11 @@ Interactive-документация: `/api/docs` (Swagger).
 
 | Метод | Путь | Параметры | Возвращает |
 |---|---|---|---|
-| GET | `/spaces/home` | — | `{status, titles{}, hero[], cont[], rows{trend, popular, top, new, series, topSeries, anime}}`; `cont` — «продолжить просмотр» (для авторизованных). Ряды — как HOME_SECTIONS старой версии («В тренде / Популярное сейчас / Лучшие по рейтингу / Новинки / Популярные сериалы / Лучшие сериалы / Аниме»), строятся по каталогу: популярность = голоса (`vote_count`), топы = рейтинг; карточки без голосов/рейтинга (kodik-минималки) в ряды не попадают. **Кэш**: сборка раз в сутки (`home_cache_ttl_min`) сохраняется в `cache_entries` и раздаётся из «пула»; протухшая — отдаётся сразу, пересобирается в фоне (stale-while-revalidate, окно `home_cache_stale_days`). Персональное (статусы, «Продолжить просмотр») накладывается поверх кэша на каждый запрос |
+| GET | `/spaces/home` | — | `{status, titles{}, hero[], cont[], rows{trend, popular, top, new, series, topSeries, anime}}`; `cont` — «продолжить просмотр» (для авторизованных). Ряды — как HOME_SECTIONS старой версии («В тренде / Популярное сейчас / Лучшие по рейтингу / Новинки / Популярные сериалы / Лучшие сериалы / Аниме»). Механизм — перенос `_rebuild_home_cache` старой версии: ряды — кандидаты **TMDB** (тренды недели, популярные/топовые фильмы и сериалы, новинки месяца), из которых остаются только тайтлы с **ID Кинопоиска** (плееры работают по kp-id): БД-first мост (каталог по tmdb/imdb/kp — бесплатно) + kinopoisk_id из `/external_ids` TMDB + поиск КП по imdb в пределах бюджета (`home_kp_lookups`, «нет на КП» помним `home_kp_neg_ttl_days`). Найденное записывается в каталог (`HOME_TMDB_ENABLED=false` — ряды только из каталога, как раньше; аниме-ряд всегда из каталога). **Кэш**: сборка раз в сутки (`home_cache_ttl_min`) сохраняется в `cache_entries` и раздаётся из «пула»; протухшая — отдаётся сразу, пересобирается в фоне (stale-while-revalidate, окно `home_cache_stale_days`). Персональное (статусы, «Продолжить просмотр») накладывается поверх кэша на каждый запрос |
 | GET | `/spaces/catalog` | `limit` (1–200, по умолч. 60) | `{status, titles{}}` |
-| GET | `/spaces/title` | `id` — title_id или slug (`kp:77044`) | `{status, titles{}, tp, stills[], chars[], castPeople[], chronology[], seasons[], similar[], popular[]}` |
+| GET | `/spaces/title` | `id` — title_id или slug (`kp:77044`) | `{status, titles{}, tp, stills[], chars[], castPeople[], chronology[], seasons[], similar[], popular[]}`. **Кинопоиск-обогащение** (как kp-details старой версии, `KP_EXTRAS_ENABLED`): при первом открытии тайтла с kp-id лениво собираются и пишутся в БД — кадры (`stills`, /v2.2 films/{id}/images), актёры (persons/roles, у карточек `id` — открывается страница актёра) и хронология (приквелы/сиквелы; связанные тайтлы ЗАПИСЫВАЮТСЯ в каталог). Повторные заходы — из БД (маркеры в `extra["kp_extras"]`) |
 | GET | `/spaces/manga` | — | `{now, status, statusFull, titles{}}` (карточки манги) |
-| GET | `/spaces/person` | `id`, `mode=seiyuu|people` | `{status, titles{}, persons{...}}` |
+| GET | `/spaces/person` | `id`, `mode=seiyuu\|people` | `{status, titles{}, persons{...}}`. Карточка актёра Кинопоиска (факты, рост, дата и место рождения, /v1/staff/{id}) дозаполняется лениво при первом заходе |
 | GET | `/spaces/mylist` | — (авторизация) | `{status, titles{}}` — карточки со `status` |
 | GET | `/spaces/colls` | — | `{key, posters{}, demo[], seed[]}` |
 | GET | `/spaces/collections` | — | публичные подборки |
@@ -55,11 +55,11 @@ Interactive-документация: `/api/docs` (Swagger).
 |---|---|---|
 | GET | `/titles` | список с фильтрами: `kind` (film,serial,anime,cartoon — через запятую), `genre`, `exclude_genre`, `country`, `era` (2020/2010/2000/old), `rating_min`, `rating_low`, `status`, `year`, `q`, `sort` (pop,rating,new,year,alpha), `franchise`, `random_pick`, `page`, `limit` |
 | GET | `/titles/random` | случайная карточка (`kind` опционально) |
-| GET | `/titles/{id}` | полная карточка: + wideList, stills, ratings, externalIds, сезоны, статус/прогресс пользователя |
-| GET | `/titles/{id}/chronology` | таймлайн франшизы `[{t, kind, current}]` |
+| GET | `/titles/{id}` | полная карточка: + wideList, stills, ratings, externalIds, сезоны, статус/прогресс пользователя (кадры/актёры/хронология — тот же ленивый Кинопоиск-сбор) |
+| GET | `/titles/{id}/chronology` | таймлайн: франшиза (аниме-каталог) ИЛИ приквелы/сиквелы Кинопоиска `[{t, kind, current}]` (`kind`: «Сезон 2» / «Сиквел» / «Приквел» / …) |
 | GET | `/titles/{id}/similar` | похожие |
 | GET | `/titles/{id}/seasons` | `[{n, year, tag, count, titles[]}]` — названия серий |
-| GET | `/titles/{id}/people` | `{chars[], castPeople[]}` |
+| GET | `/titles/{id}/people` | `{chars[{name, role, va, vaId, img}], castPeople[{name, role, id, img}]}` — `id`/`vaId` — внутренние id персон (страницы актёров/сэйю) |
 | GET | `/titles/by-external/{source}/{value}` | резолв по внешнему ID (kinopoisk, shikimori, imdb, …) |
 | GET | `/titles/by-key/{key}` | резолв по любому ключу: числовой id, старый canonical_id (`kp:258621`, `title:западня:1950`), название |
 | GET | `/search?q=` | единый поиск: названия, внешние ID (в т.ч. ссылки Кинопоиска/Shikimori), персоны, подборки. Опечатки: при пустой подстроке — pg_trgm `word_similarity` (запрос против наилучшего названия в блобе, порог 0.5): «сверхестественное» без ъ находит «Сверхъестественное». **Полноценный поиск**: если локально не нашлось — запрос уходит в Kinopoisk Unofficial (search-by-keyword; ссылка/gолый ID → карточка по ID), найденные тайтлы ЗАПИСЫВАЮТСЯ в БД (slug `kp:<id>` + внешний kinopoisk/imdb ID + жанры/страны/рейтинги) — как /api/search/global старой версии. Кэш в cache_entries (12 ч, «пусто» — 20 мин), полные карточки — фоновый добор `/v2.2/films/{id}`. Без ключей/при ошибке API поиск молча работает по локальной БД |

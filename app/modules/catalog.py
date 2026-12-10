@@ -415,6 +415,15 @@ async def _load_title(db, title_id: int) -> Title:
 @router.get("/titles/{title_id}")
 async def get_title(title_id: int, db: DbDep, user: OptionalUser):
     t = await _load_title(db, title_id)
+
+    # Кинопоиск: кадры/актёры/хронология — ленивый сбор с записью в БД
+    # (тот же механизм, что у spaces/title — маркеры в extra не дают двойной работы)
+    try:
+        from app.services.kinopoisk_extras import ensure_title_extras
+
+        await ensure_title_extras(db, t)
+    except Exception:  # noqa: BLE001 — карточка не должна 500-ить
+        pass
     return title_full(
         t,
         status=await _user_status(db, user, t.id),
@@ -424,10 +433,18 @@ async def get_title(title_id: int, db: DbDep, user: OptionalUser):
 
 @router.get("/titles/{title_id}/chronology")
 async def chronology(title_id: int, db: DbDep):
-    """Хронология франшизы: [{t: карточка, kind: «Сезон 1»|«OVA»|«Фильм", current: bool}]"""
+    """Хронология: франшиза (аниме-каталог) либо приквелы/сиквелы
+    Кинопоиска (extra["kp_chronology"], собирает kinopoisk_extras).
+    [{t: карточка, kind: «Сезон 1»|«Сиквел»|…, current: bool}]"""
     t = await _load_title(db, title_id)
     if not t.franchise_id:
-        return {"franchise": None, "items": []}
+        try:
+            from app.services.kinopoisk_extras import kp_chronology_items
+
+            items, _ = await kp_chronology_items(db, t)
+            return {"franchise": None, "items": items}
+        except Exception:  # noqa: BLE001
+            return {"franchise": None, "items": []}
     rows = await db.scalars(
         select(Title)
         .options(selectinload(Title.genres))
@@ -480,10 +497,13 @@ async def seasons(title_id: int, db: DbDep):
 
 @router.get("/titles/{title_id}/people")
 async def people(title_id: int, db: DbDep):
-    """Персонажи (с сэйю) и актёры: {chars: [{name, role, va, img}], castPeople: [...]}"""
+    """Персонажи (с сэйю) и актёры: {chars: [{name, role, va, vaId, img}],
+    castPeople: [{name, role, id, img}]} — id/vaId — внутренние id персон,
+    по ним открывается страница актёра/сэйю."""
     await _load_title(db, title_id)
     rows = await db.scalars(
         select(Role)
+        .options(selectinload(Role.person))
         .where(Role.title_id == title_id)
         .order_by(asc(Role.position))
     )
@@ -492,9 +512,11 @@ async def people(title_id: int, db: DbDep):
         person_name = r.person.name_ru if r.person else None
         if r.is_character:
             chars.append({"name": r.character_name, "role": r.character_role,
-                          "va": person_name, "img": r.character_photo})
+                          "va": person_name, "vaId": r.person_id,
+                          "img": r.character_photo})
         else:
             cast.append({"name": person_name or r.character_name, "role": r.character_role,
+                         "id": r.person_id,
                          "img": r.character_photo or (r.person.photo_url if r.person else None)})
     return {"chars": chars, "castPeople": cast}
 
@@ -915,8 +937,19 @@ async def get_person(person_id: int, db: DbDep):
     p = await db.get(Person, person_id)
     if not p:
         raise ApiError("not_found", "Персона не найдена", 404)
+
+    # карточка актёра из Кинопоиска (факты, рост, день рождения) — лениво,
+    # один раз на персону; дальше — из БД
+    try:
+        from app.services.kinopoisk_extras import ensure_person_details
+
+        await ensure_person_details(db, p)
+    except Exception:  # noqa: BLE001 — страница персоны не должна падать
+        pass
+
     roles = await db.scalars(
         select(Role)
+        .options(selectinload(Role.person))
         .where(or_(Role.person_id == p.id, Role.character_name == p.name_ru))
         .order_by(asc(Role.position))
     )

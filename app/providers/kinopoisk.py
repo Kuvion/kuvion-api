@@ -204,6 +204,43 @@ class KinopoiskProvider(Provider):
     async def staff(self, kp_id: int | str) -> list[dict]:
         return await self._request(f"/v1/staff", {"filmId": kp_id}) or []
 
+    async def person(self, staff_id: int | str) -> dict:
+        """Полная карточка человека (v1/staff/{id}): факты, рост, дата и
+        место рождения, вся фильмография — для страницы актёра."""
+        return await self._request(f"/v1/staff/{staff_id}")
+
+    async def images(self, kp_id: int | str, img_type: str = "STILL", page: int = 1) -> dict:
+        """Кадры/постеры/арты (v2.2 /films/{id}/images). type=STILL — кадры."""
+        return await self._request(
+            f"/v2.2/films/{kp_id}/images", {"type": img_type, "page": page}
+        )
+
+    async def sequels(self, kp_id: int | str) -> list[dict]:
+        """Сиквелы/приквелы/спин-оффы (v2.1 sequels_and_prequels) — хронология.
+
+        Перенос старой версии (kinopoisk_provider.sequels): эндпоинт живёт
+        только в v2.1; фильтруем однозначные связи — ANOTHER и пустой
+        relation сайт Кинопоиска не показывает, из-за них появлялись
+        «лишние» сиквелы."""
+        data = await self._request(f"/v2.1/films/{kp_id}/sequels_and_prequels")
+        keep = {"SEQUEL", "PREQUEL", "FRESH", "REMAKE", "SPIN_OFF"}
+        out: list[dict] = []
+        for s in data if isinstance(data, list) else []:
+            if not isinstance(s, dict):
+                continue
+            fid = str(s.get("filmId") or s.get("kinopoiskId") or "").strip()
+            rel = str(s.get("relationType") or s.get("relation") or "").upper()
+            if not fid or rel not in keep:
+                continue
+            out.append({
+                "kinopoisk_id": fid,
+                "name_ru": (s.get("nameRu") or "").strip() or None,
+                "name_orig": (s.get("nameEn") or s.get("nameOriginal") or "").strip() or None,
+                "poster": s.get("posterUrl") or s.get("posterUrlPreview") or None,
+                "relation": rel,
+            })
+        return out
+
     async def similars(self, kp_id: int | str) -> dict:
         return await self._request(f"/v2.2/films/{kp_id}/similars")
 

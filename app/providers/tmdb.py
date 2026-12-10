@@ -90,6 +90,9 @@ class TmdbProvider(Provider):
             "tmdb_id": str(item.get("id") or "") or None,
             "rating": round(float(rating), 1) if isinstance(rating, (int, float)) and rating else None,
             "popularity": int(item.get("popularity") or 0),
+            # голоса TMDB — драйвер сортировки каталога «популярные»
+            # (как vote_count_tmdb в старом каталоге)
+            "vote_count": int(item.get("vote_count") or 0),
             "is_new": media_type == "movie" and bool(date),
         }
 
@@ -124,18 +127,25 @@ class TmdbProvider(Provider):
     # ---------- списки главной (как в старой версии) ----------
 
     async def home_lists(self, limit: int = 20) -> dict[str, list[dict]]:
-        """Все ряды главной за один вызов (тренды/популярное/топы/новинки/аниме)."""
-        from datetime import date as _date
+        """Все ряды главной за один вызов (тренды/популярное/топы/новинки/аниме).
 
-        today = _date.today().isoformat()
+        Новинки — окно последнего месяца, как в _rebuild_home_cache старой
+        версии: sort_by=popularity.desc + primary_release_date.gte/lte +
+        vote_count.gte=20 (а не свежая-дата-первой: без фильтра голосов в
+        ряд попадает студийный мусор с 2 оценками)."""
+        from datetime import date as _date, timedelta as _td
+
+        today = _date.today()
+        month_ago = (today - _td(days=30)).isoformat()
         trending, popular_movies, top_movies, new_movies, popular_tv, top_tv, anime = (
             await self.list_page("/trending/all/week", limit=limit),
             await self.list_page("/movie/popular", "movie", limit=limit),
             await self.list_page("/movie/top_rated", "movie", limit=limit),
             await self.list_page("/discover/movie", "movie", params={
-                "sort_by": "primary_release_date.desc",
-                "primary_release_date.lte": today,
-                "vote_count.gte": 50,
+                "sort_by": "popularity.desc",
+                "primary_release_date.gte": month_ago,
+                "primary_release_date.lte": today.isoformat(),
+                "vote_count.gte": 20,
             }, limit=limit),
             await self.list_page("/tv/popular", "tv", limit=limit),
             await self.list_page("/tv/top_rated", "tv", limit=limit),

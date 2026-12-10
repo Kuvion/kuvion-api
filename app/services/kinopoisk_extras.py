@@ -1,0 +1,452 @@
+"""Обогащение карточки тайтла данными Кинопоиска: кадры, актёры, хронология.
+
+Перенос механизма старой версии (main.py::kp-details): эндпоинт фильма
+собирал всё ОДНИМ параллельным заходом — staff, кадры, sequels_and_prequels —
+и сохранял в БД, дальше страница читала из кэша.
+
+Здесь так же, но данные сразу пишутся в постоянные таблицы каталога:
+  • кадры  → titles.stills (v2.2 /films/{id}/images?type=STILL);
+  • актёры → persons + roles (v1 /staff?filmId=): карточки актёров на
+    странице тайтла получают наши внутренние id — по ним открывается
+    страница актёра (v1 /staff/{id} добирает факты, рост, день рождения);
+  • хронология → v2.1 /films/{id}/sequels_and_prequels: связанные тайтлы
+    ЗАПИСЫВАЮТСЯ в БД (как новые тайтлы поиска), а цепочка связей
+    сохраняется в titles.extra["kp_chronology"].
+
+Экономия квоты (500 запросов/сут на ключ) — как в старой версии:
+  • маркеры в titles.extra["kp_extras"]: собранное не переспрашиваем,
+    пустые ответы помнятся kp_extras_retry_days и повторяются редко;
+  • всё делается лениво: только при открытии страницы тайтла/актёра,
+    а не для всей базы разом;
+  • дедуп: тайтл в обогащении не обогащается повторно (защита от F5).
+"""
+import asyncio
+import logging
+from datetime import datetime, timezone
+
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.config import get_settings
+from app.models.catalog import ExternalId, Person, Role, Title
+from app.services.normalize import normalize_title
+
+log = logging.getLogger("kuvion")
+
+# порядок связей в хронологии: приквелы → сам тайтл → сиквелы → прочее
+_RELATION_ORDER = {"PREQUEL": 0, "CURRENT": 1, "SEQUEL": 2, "FRESH": 3,
+                   "REMAKE": 4, "SPIN_OFF": 5}
+RELATION_RU = {"PREQUEL": "Приквел", "SEQUEL": "Сиквел", "FRESH": "Продолжение",
+               "REMAKE": "Ремейк", "SPIN_OFF": "Спин-офф"}
+
+# профессии, попадающие в ленту «Актёры и роли» (как actors старой версии)
+_CAST_PROFESSIONS = {"ACTOR"}
+# ключи для «О тайтле» (facts) — списками имён, как facts старой версии
+_FACT_PROFESSIONS = (
+    ("DIRECTOR", "directors"), ("WRITER", "writers"), ("PRODUCER", "producers"),
+    ("OPERATOR", "operators"), ("COMPOSER", "composers"), ("PAINTER", "designers"),
+    ("EDITOR", "editors"),
+)
+
+_inflight: set[int] = set()   # id тайтлов/персон в обогащении — не плодим параллель
+_staff_lock = asyncio.Lock()  # запись persons/roles — по одному (дедуп персон)
+
+
+def title_kp_id(title: Title) -> str | None:
+    """ID Кинопоиска тайтла (external «kinopoisk» либо slug kp:<id>)."""
+    for e in (title.external or []):
+        if e.source == "kinopoisk" and (e.value or "").strip():
+            return e.value.strip()
+    slug = (title.slug or "").strip()
+    if slug.startswith("kp:"):
+        return slug.split(":", 1)[1]
+    return None
+
+
+def _marker_ok(state: dict, part: str) -> bool:
+    """True, если часть уже собрана (или пустой ответ ещё свеж — API не дёргаем)."""
+    st = (state or {}).get(part)
+    if not isinstance(st, dict) or not st.get("ts"):
+        return False
+    cfg = get_settings()
+    if st.get("n", 0) > 0:
+        return True  # успех — навсегда
+    try:  # «пусто» — пробуем снова через retry_days
+        age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(st["ts"])).days
+    except (TypeError, ValueError):
+        return False
+    return age_days < cfg.kp_extras_retry_days
+
+
+def _set_marker(state: dict, part: str, n: int) -> None:
+    state[part] = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "n": int(n)}
+
+
+async def _has_roles(db: AsyncSession, title_id: int) -> bool:
+    return bool(await db.scalar(
+        select(func.count()).select_from(Role).where(Role.title_id == title_id)
+    ))
+
+
+async def _fetch_stills(provider, kp: str) -> list[str]:
+    """Кадры тайтла: v2.2 images?type=STILL — ссылки на полные картинки."""
+    cfg = get_settings()
+    data = await asyncio.wait_for(provider.images(kp, "STILL"), timeout=cfg.kp_extras_timeout)
+    urls: list[str] = []
+    for it in (data.get("items") or []) if isinstance(data, dict) else []:
+        if isinstance(it, dict):
+            url = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
+            if url and url not in urls:
+                urls.append(url)
+    return urls[:cfg.kp_extras_stills_max]
+
+
+async def _fetch_staff(provider, kp: str) -> list[dict]:
+    cfg = get_settings()
+    data = await asyncio.wait_for(provider.staff(kp), timeout=cfg.kp_extras_timeout)
+    return [p for p in (data or []) if isinstance(p, dict)][:cfg.kp_extras_cast_max * 3]
+
+
+async def _fetch_sequels(provider, kp: str) -> list[dict]:
+    cfg = get_settings()
+    return await asyncio.wait_for(provider.sequels(kp), timeout=cfg.kp_extras_timeout)
+
+
+async def _find_person(db: AsyncSession, staff_id: str, name_ru: str | None,
+                       name_orig: str | None) -> Person | None:
+    """Существующая персона: по slug kp-person:<id>, затем по имени."""
+    if staff_id:
+        p = await db.scalar(select(Person).where(Person.slug == f"kp-person:{staff_id}"))
+        if p is not None:
+            return p
+    if name_ru:
+        p = await db.scalar(select(Person).where(
+            or_(Person.name_ru == name_ru, Person.name_ru == name_orig),
+            Person.kind == "people"))
+        if p is not None:
+            return p
+    return None
+
+
+async def _persist_staff(db: AsyncSession, title: Title, staff: list[dict]) -> None:
+    """Актёры → persons + roles (лента «Актёры и роли», страницы актёров).
+
+    Замок: два тайтла, обогащающиеся параллельно, могут создать одну и ту
+    же звезду дважды. Дедуп по slug kp-person:<staffId> и по имени.
+    """
+    async with _staff_lock:
+        position = (await db.scalar(
+            select(func.coalesce(func.max(Role.position), -1))
+            .where(Role.title_id == title.id)
+        ) or -1)
+        known = set(await db.scalars(select(Role.person_id).where(Role.title_id == title.id)))
+        for item in staff:
+            prof = str(item.get("professionKey") or "").upper()
+            if prof not in _CAST_PROFESSIONS:
+                continue
+            name_ru = (item.get("nameRu") or "").strip() or None
+            name_orig = (item.get("nameEn") or "").strip() or None
+            if not name_ru and not name_orig:
+                continue
+            person = await _find_person(db, str(item.get("staffId") or ""), name_ru, name_orig)
+            if person is None:
+                person = Person(
+                    slug=_person_slug(str(item.get("staffId") or ""), name_ru or name_orig or "?"),
+                    name_ru=name_ru or name_orig,
+                    name_orig=name_orig,
+                    kind="people",
+                    photo_url=(item.get("posterUrl") or "").strip() or None,
+                    extra={
+                        "kp_staff_id": str(item.get("staffId") or "").strip() or None,
+                        "profession": (item.get("professionText") or "").strip() or None,
+                    },
+                )
+                db.add(person)
+                await db.flush()
+            if person.id in known:
+                continue
+            position += 1
+            db.add(Role(
+                title_id=title.id,
+                person_id=person.id,
+                # имя дублем: роль хранит его и для вывода без JOIN
+                character_name=person.name_ru,
+                # «Пол Атрейдес» — поле description у ACTOR; иначе профессия
+                character_role=(item.get("description") or "").strip()
+                or (item.get("professionText") or "").strip() or "Актёр",
+                character_photo=person.photo_url,
+                position=position,
+                is_character=False,
+            ))
+            known.add(person.id)
+
+
+def _person_slug(staff_id: str, name: str) -> str:
+    if staff_id:
+        return f"kp-person:{staff_id}"
+    base = f"person:{normalize_title(name)[:80]}"
+    return base or "person:unknown"
+
+
+def _staff_facts(staff: list[dict]) -> dict[str, list[str]]:
+    facts: dict[str, list[str]] = {}
+    for key, field in _FACT_PROFESSIONS:
+        names = []
+        for item in staff:
+            if str(item.get("professionKey") or "").upper() != key:
+                continue
+            name = (item.get("nameRu") or item.get("nameEn") or "").strip()
+            if name and name not in names:
+                names.append(name)
+        if names:
+            facts[field] = names[:6]
+    return facts
+
+
+async def _persist_sequels(db: AsyncSession, title: Title, seq: list[dict]) -> None:
+    """Хронология: связанные тайтлы пишем в БД (полноценные карточки —
+    страница, плееры по kp-id), цепочку сохраняем в extra["kp_chronology"]."""
+    from app.services.kinopoisk_search import schedule_enrich, upsert_search_titles
+
+    own_kp = title_kp_id(title)
+    chain: list[dict] = []
+    cards: list[dict] = []
+    for item in seq:
+        kp = str(item.get("kinopoisk_id") or "").strip()
+        if not kp or kp == own_kp or any(e["kp"] == kp for e in chain):
+            continue
+        chain.append({"kp": kp, "rel": item.get("relation") or "SEQUEL"})
+        cards.append({
+            "kinopoisk_id": int(kp) if kp.isdigit() else kp,
+            "name_ru": item.get("name_ru") or item.get("name_orig"),
+            "name_orig": item.get("name_orig"),
+            "poster": item.get("poster"),
+            "kind": title.kind,  # сиквелы сериала — сериалы, фильма — фильмы
+        })
+    if cards:
+        _, _, new_cards = await upsert_search_titles(db, cards)
+        if new_cards:
+            schedule_enrich(new_cards)  # фоном добираем полные карточки
+
+    chain.append({"kp": own_kp, "rel": "CURRENT"})
+    chain.sort(key=lambda e: _RELATION_ORDER.get(e.get("rel"), 9))
+    if len(chain) > 1:  # пустая выдача не считается цепочкой — переспросим через retry_days
+        extra = dict(title.extra or {})
+        extra["kp_chronology"] = chain
+        title.extra = extra
+
+
+async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
+    """Собрать недостающее для карточки тайтла (кадры/актёры/хронология).
+
+    Идемпотентно: собранное хранится в БД, повторные вызовы почти бесплатны
+    (маркеры в extra). Возвращает множество ДОБЫЧЛЕННЫХ частей — если среди
+    них «staff», вызывающему стоит перезагрузить объект (roles уже в БД,
+    но загруженная коллекция устарела). Ошибки не роняют страницу: нет
+    кадров — секция просто скрыта.
+    """
+    cfg = get_settings()
+    fetched: set[str] = set()
+    if not cfg.kp_extras_enabled or title.id in _inflight:
+        return fetched
+
+    kp = title_kp_id(title)
+    if not kp:
+        return fetched
+
+    from app.services.kinopoisk_search import get_provider
+
+    provider = get_provider()
+    if provider is None:
+        return fetched
+
+    extra = dict(title.extra or {})
+    state: dict = dict(extra.get("kp_extras") or {})
+    need_stills = not (title.stills or []) and not _marker_ok(state, "stills")
+    need_staff = not await _has_roles(db, title.id) and not _marker_ok(state, "staff")
+    need_seq = (not title.franchise_id and "kp_chronology" not in extra
+                and not _marker_ok(state, "sequels"))
+    if not (need_stills or need_staff or need_seq):
+        return fetched
+
+    _inflight.add(title.id)
+    try:
+        facts: dict | None = None
+        results = await asyncio.gather(
+            _fetch_stills(provider, kp) if need_stills else _skip(),
+            _fetch_staff(provider, kp) if need_staff else _skip([]),
+            _fetch_sequels(provider, kp) if need_seq else _skip([]),
+            return_exceptions=True,
+        )
+
+        if need_stills:
+            res = results[0]
+            if isinstance(res, BaseException):
+                log.info("[kp-extras] кадры kp:%s не получены: %s", kp, res)
+            elif isinstance(res, list):
+                title.stills = res
+                _set_marker(state, "stills", len(res))
+                fetched.add("stills")
+
+        if need_staff:
+            res = results[1]
+            if isinstance(res, BaseException):
+                log.info("[kp-extras] актёры kp:%s не получены: %s", kp, res)
+            elif isinstance(res, list):
+                await _persist_staff(db, title, res)
+                _set_marker(state, "staff", len(res))
+                fetched.add("staff")
+                facts = _staff_facts(res)
+
+        if need_seq:
+            res = results[2]
+            if isinstance(res, BaseException):
+                log.info("[kp-extras] хронология kp:%s не получена: %s", kp, res)
+            elif isinstance(res, list):
+                try:
+                    await _persist_sequels(db, title, res)
+                    _set_marker(state, "sequels", len(res))
+                    fetched.add("sequels")
+                except Exception as ex:  # noqa: BLE001 — запись сиквелов не рушит остальное
+                    log.info("[kp-extras] хронология kp:%s не записана: %s", kp, ex)
+
+        if fetched:
+            # extra перечитываем: _persist_sequels мог дописать kp_chronology
+            # в свою копию (не затираем её старым слепком)
+            final = dict(title.extra or {})
+            final["kp_extras"] = state
+            if facts:
+                merged = dict(final.get("facts") or {})
+                merged.update(facts)
+                final["facts"] = merged
+            title.extra = final
+            await db.commit()
+            log.info("[kp-extras] kp:%s собрано: %s", kp, ", ".join(sorted(fetched)))
+    finally:
+        _inflight.discard(title.id)
+    return fetched
+
+
+async def _skip(value=None):
+    """Заглушка для gather: часть не нужна."""
+    return value
+
+
+async def kp_chronology_items(
+    db: AsyncSession, title: Title
+) -> tuple[list[dict], list[Title]]:
+    """Хронология из extra["kp_chronology"] — приквелы/сиквелы Кинопоиска,
+    когда у тайтла нет франшизы (франшизы — для аниме-каталога).
+
+    Возвращает ([{t: карточка, kind: «Сиквел», current: bool}], тайтлы
+    цепочки): карточки рисует фронт как хронологию франшизы, тайтлы
+    вызывающий добавляет в словарь выдачи (статусы «моего списка»).
+    """
+    chain = (title.extra or {}).get("kp_chronology") or []
+    if not isinstance(chain, list):
+        return [], []
+    kps = [str(e.get("kp")) for e in chain if isinstance(e, dict) and e.get("kp")]
+    kps = [k for k in kps if k]
+    if not kps:
+        return [], []
+
+    rows = await db.execute(
+        select(Title, ExternalId.value)
+        .join(ExternalId, ExternalId.title_id == Title.id)
+        .where(ExternalId.source == "kinopoisk", ExternalId.value.in_(kps))
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+    )
+    by_kp = {value: t for t, value in rows}
+
+    from app.modules.catalog import title_card
+
+    items: list[dict] = []
+    chain_titles: list[Title] = []
+    for entry in chain:
+        if not isinstance(entry, dict):
+            continue
+        kp = str(entry.get("kp") or "")
+        rel = str(entry.get("rel") or "")
+        if rel == "CURRENT" or kp == title_kp_id(title):
+            if not any(it["current"] for it in items):
+                items.append({"t": title_card(title), "kind": None, "current": True})
+            continue
+        t = by_kp.get(kp)
+        if t is None:
+            continue  # связанный тайтл ещё не записан — не ломаем порядок
+        chain_titles.append(t)
+        items.append({
+            "t": title_card(t),
+            "kind": RELATION_RU.get(rel, "Связанное"),
+            "current": False,
+        })
+    return items, chain_titles
+
+
+async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
+    """Карточка актёра: факты/рост/дата и место рождения (v1 /staff/{id}).
+
+    Вызывается со страницы актёра, когда персона пришла из Кинопоиска и
+    описания ещё нет. Данные остаются в БД — второй заход бесплатный.
+    """
+    cfg = get_settings()
+    if not cfg.kp_extras_enabled:
+        return False
+    staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
+    if not staff_id or person.description or person.id in _inflight:
+        return False
+
+    from app.services.kinopoisk_search import get_provider
+
+    provider = get_provider()
+    if provider is None:
+        return False
+
+    _inflight.add(person.id)
+    try:
+        raw = await asyncio.wait_for(provider.person(staff_id), timeout=cfg.kp_extras_timeout)
+    except Exception as ex:  # noqa: BLE001 — страница актёра не должна падать
+        log.info("[kp-extras] персона staff:%s не получена: %s", staff_id, ex)
+        return False
+    finally:
+        _inflight.discard(person.id)
+    if not isinstance(raw, dict):
+        return False
+
+    extra = dict(person.extra or {})
+    facts = [str(x).strip() for x in (raw.get("facts") or []) if str(x or "").strip()]
+    if not person.description and facts:
+        person.description = "\n\n".join(facts)[:4000]
+    if not person.photo_url and raw.get("posterUrl"):
+        person.photo_url = raw["posterUrl"]
+    if raw.get("profession"):
+        extra["profession"] = str(raw["profession"]).strip()
+    if raw.get("birthDate"):
+        extra["birth_date"] = _fmt_date(raw["birthDate"])
+    if raw.get("deathDate"):
+        extra["death_date"] = _fmt_date(raw["deathDate"])
+    if raw.get("birthPlace"):
+        places = raw["birthPlace"]
+        if isinstance(places, list):
+            places = ", ".join(str(x) for x in places if x)
+        if str(places).strip():
+            extra["birth_place"] = str(places).strip()
+    if facts:
+        extra["facts"] = facts
+    person.extra = extra
+    await db.commit()
+    log.info("[kp-extras] персона staff:%s (%s) дозаполнена", staff_id, person.name_ru)
+    return True
+
+
+def _fmt_date(value) -> str | None:
+    """«1976-06-04T00:00:00.000Z» → «04.06.1976»."""
+    s = str(value or "").strip()
+    if not s:
+        return None
+    parts = s[:10].split("-")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        y, m, d = parts
+        return f"{d}.{m}.{y}"
+    return s[:10]

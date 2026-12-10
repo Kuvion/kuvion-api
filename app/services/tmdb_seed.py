@@ -78,8 +78,11 @@ async def _link_ext(db, title: Title, source: str, value: str | None) -> bool:
 
 
 async def upsert_title(db, item: dict, genres_cache: _GenreCache,
-                       stats: dict, mark_new: bool = False) -> None:
-    """Карточка TMDB → titles/external_ids/genres. Существующие не трогаем."""
+                       stats: dict, mark_new: bool = False) -> tuple[Title | None, bool]:
+    """Карточка TMDB → titles/external_ids/genres. Существующие не трогаем.
+
+    Возвращает (тайтл, создан ли) — главной нужно знать, какие карточки
+    только что родились (им фоном добираем полные карточки Кинопоиска)."""
     tmdb_id = item.get("tmdb_id")
     ext = item.get("_ext") or {}
     kp_id = str(ext.get("kinopoisk_id") or "").strip()
@@ -114,6 +117,9 @@ async def upsert_title(db, item: dict, genres_cache: _GenreCache,
                 release_status="done",
                 rating=item.get("rating"),
                 popularity=item.get("popularity") or 0,
+                # голоса TMDB — сортировка «популярные» (без голосов карточка
+                # уехала бы в конец каталога, как kodik-минималки)
+                vote_count=int(item.get("vote_count") or 0),
                 poster_url=item.get("poster"),
                 wide_urls=[item["backdrop"]] if item.get("backdrop") else [],
                 extra={"format": item.get("format"), "source": "tmdb"},
@@ -166,6 +172,7 @@ async def upsert_title(db, item: dict, genres_cache: _GenreCache,
             db.add(TitleGenre(title_id=title.id, genre_id=genre.id))
             existing_genres.add(genre.id)
             stats["genres"] += 1
+    return title, created
 
 
 async def catalog_is_empty(db) -> bool:

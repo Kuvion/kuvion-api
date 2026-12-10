@@ -9,7 +9,20 @@ Kodik / Anilibria), плееры, аккаунты, «Мой список», к�
 - **Python 3.11+**, FastAPI, SQLAlchemy 2 (async), httpx
 - **PostgreSQL 16** — основная БД (SQLite — только для тестов)
 - JWT (access + refresh), bcrypt (+ проверка старых паролей при входе)
-- pytest: 32 теста — логика, провайдеры, импортёр, полный smoke API
+- pytest: логика, провайдеры, импортёр, полный smoke API — все тесты
+  идут на SQLite без внешних сервисов
+
+## Механизмы каталога (перенос старой версии)
+
+- **Полноценный поиск** — Kinopoisk Unofficial (search-by-keyword, опечатки
+  через триграммы) + **запись новых тайтлов в БД** (slug `kp:<id>`, плееры
+  сразу работают); кэш выдачи 12 ч, фоновый добор полных карточек.
+- **Карточка тайтла из Кинопоиска** — кадры, актёры (с страницами актёров:
+  факты, рост, дата рождения) и хронология приквелов/сиквелов; собирается
+  лениво при первом открытии и хранится в БД (`KP_EXTRAS_ENABLED`).
+- **Главная через TMDB** — ряды-кандидаты TMDB, отбор «есть ли тайтл на
+  Кинопоиске» (БД-first мост + бюджет поиска КП + негативный кэш), найденное
+  пишется в каталог (`HOME_TMDB_ENABLED`); аниме-ряд — из каталога.
 
 ## Быстрый старт (Windows / Linux)
 
@@ -111,9 +124,6 @@ set DATABASE_URL=postgresql+asyncpg://kuvion:kuvion@localhost:5432/kuvion
 .venv\Scripts\python -m pytest tests -q
 ```
 
-Все тесты идут на SQLite без внешних сервисов (32 теста: смоук всего API,
-сервисы склейки/нормализации, парсеры ответов провайдеров, импортёр).
-
 ## Структура
 
 ```
@@ -121,10 +131,14 @@ app/
   main.py            точка входа (CORS, роутеры, жизненный цикл)
   core/              конфиг .env, БД, ошибки, JWT/пароли, пагинация, модули
   models/            SQLAlchemy: catalog, players, social, users, manga
-  services/          normalize (типы/названия), identity (ключи), merge (склейка)
+  services/          normalize (типы/названия), identity (ключи), merge (склейка),
+                     kinopoisk_search (поиск + запись тайтлов),
+                     kinopoisk_extras (кадры/актёры/хронология),
+                     home_feed (TMDB-ряды главной с отбором по Кинопоиску),
+                     tmdb_seed (сеялка каталога), schedule (AniLiberty)
   providers/         Shikimori (REST+GraphQL), Kinopoisk (пул ключей),
                      Kodik (авто-токен, прокси), Kinobox (зеркала+прокси),
-                     AniLiberty v1
+                     AniLiberty v1, TMDB (ряды главной + external_ids)
   modules/           роутеры: auth, users, catalog, players, spaces, mylist,
                      comments, collections, manga, plus
 scripts/             launcher (uvicorn + туннель + api-url.json),
@@ -148,7 +162,8 @@ tests/               pytest
 | Источник | Назначение | Ключ | Примечание |
 |---|---|---|---|
 | Shikimori | аниме-каталог, франшизы (приоритетный) | не нужен (User-Agent) | ~5 р/с, GraphQL пачками по 10 |
-| Kinopoisk Unofficial | фильмы/сериалы/люди | `X-API-KEY`, пул | ротация при 402/429 |
+| Kinopoisk Unofficial | поиск, карточки, кадры, актёры, хронология | `X-API-KEY`, пул | ротация при 402/429; квота бережётся кэшем и ленивым сбором |
+| TMDB | ряды главной, external_ids (мост на Кинопоиск) | v3 api_key | внешние id не квотятся по дням |
 | Kodik | плеер-iframe + метаданные | авто (можно свой) | при гео-блоке — `KODIK_PROXY` |
 | Kinobox | агрегатор внешних плееров (Alloha/VeoVeo/Turbo/…) | не нужен | зеркала опрашиваются параллельно, основное — `fbcdnplayer.com` (доступен из РФ без VPN); при полном гео-блоке — `KINOBOX_PROXY` |
 | AniLiberty | HLS-потоки Anilibria | не нужен | v3 мертва, используем v1 |

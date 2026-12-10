@@ -174,12 +174,34 @@ async def _home_rows(db, base, voted, rated) -> dict[str, list[Title]]:
 
 async def _home_build(db) -> dict:
     """Нейтральная сборка главной (без пользовательских данных) — то, что
-    кладём в кэш: ряды, hero, карточки без статусов. Механизм рядов —
-    _rebuild_home_cache старой версии (см. _home_rows выше)."""
+    кладём в кэш: ряды, hero, карточки без статусов.
+
+    Механизм — перенос _rebuild_home_cache старой версии: ряды собираем
+    из кандидатов TMDB и оставляем только тайтлы с ID Кинопоиска
+    (services/home_feed: БД-first мост, бюджет поиска КП, негативный кэш);
+    найденное записывается в каталог. Аниме-ряд и запасной вариант (TMDB
+    недоступен/отбор выкинул всё) — из нашего каталога (см. _home_rows)."""
     base = select(Title).options(selectinload(Title.genres), selectinload(Title.countries))
     voted = func.coalesce(Title.vote_count, 0)
     rated = func.coalesce(Title.rating, 0)
-    rows_data = await _home_rows(db, base, voted, rated)
+
+    rows_data: dict[str, list[Title]] | None = None
+    try:
+        from app.services.home_feed import build_tmdb_rows
+
+        rows_data = await build_tmdb_rows(db)
+    except Exception as ex:  # noqa: BLE001 — главная всегда должна собраться
+        log.warning("[home] TMDB-ряды не собрались: %s", ex)
+    if not rows_data or not any(rows_data.values()):
+        rows_data = await _home_rows(db, base, voted, rated)
+    else:
+        # аниме-ряд всегда из каталога: наш аниме — из Shikimori/AniLiberty,
+        # с сезонами и хронологией франшиз (TMDB его не заменит)
+        rows_data["anime"] = list(await db.scalars(
+            base.where(Title.kind == "anime")
+            .order_by(voted.desc(), rated.desc(), Title.id)
+            .limit(HOME_ROW_LIMIT)
+        ))
 
     # hero — первые карточки самого популярного ряда (как trending[0] у старой)
     top = rows_data["trend"] or list(await db.scalars(
@@ -344,13 +366,28 @@ async def space_title(db, user, key: str = "") -> dict:
     resolved = await resolve_title(db, key)
     if not resolved:
         raise ApiError("not_found", "Тайтл не найден", 404)
-    t = await db.scalar(
-        select(Title)
-        .options(selectinload(Title.genres), selectinload(Title.countries),
-                 selectinload(Title.seasons).selectinload(Season.episodes),
-                 selectinload(Title.roles).selectinload(Role.person))
-        .where(Title.id == resolved.id)
-    )
+
+    async def _load_title() -> Title:
+        return await db.scalar(
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.countries),
+                     selectinload(Title.seasons).selectinload(Season.episodes),
+                     selectinload(Title.roles).selectinload(Role.person))
+            .where(Title.id == resolved.id)
+        )
+
+    t = await _load_title()
+
+    # Кинопоиск: кадры, актёры, хронология — ленивый сбор с записью в БД
+    # (как kp-details старой версии: первый заход собрал, дальше — из БД).
+    # Данные пишутся в БД мимо загруженных коллекций объекта, поэтому роли
+    # ниже читаем прямым запросом, а не через t.roles.
+    try:
+        from app.services.kinopoisk_extras import ensure_title_extras
+
+        await ensure_title_extras(db, t)
+    except Exception as ex:  # noqa: BLE001 — страница тайтла не должна падать
+        log.info("[title] обогащение Кинопоиска не удалось: %s", ex)
 
     related: list[Title] = []
     chronology: list[dict] = []
@@ -369,6 +406,16 @@ async def space_title(db, user, key: str = "") -> dict:
             "kind": m.timeline_kind or (f"Сезон {m.season_number}" if m.season_number else None),
             "current": m.id == t.id,
         } for m in members]
+    if not chronology:
+        # хронология без франшизы: приквелы/сиквелы Кинопоиска (extra["kp_chronology"])
+        try:
+            from app.services.kinopoisk_extras import kp_chronology_items
+
+            chronology, chain_titles = await kp_chronology_items(db, t)
+            seen_rel = {t.id, *(x.id for x in related)}
+            related.extend(x for x in chain_titles if x.id not in seen_rel)
+        except Exception as ex:  # noqa: BLE001
+            log.info("[title] хронология Кинопоиска не собрана: %s", ex)
 
     similar = list(await db.scalars(
         select(Title)
@@ -392,14 +439,22 @@ async def space_title(db, user, key: str = "") -> dict:
     ))
 
     chars, cast = [], []
-    for r in (t.roles or []):
+    role_rows = await db.scalars(
+        select(Role)
+        .options(selectinload(Role.person))
+        .where(Role.title_id == t.id)
+        .order_by(asc(Role.position))
+    )
+    for r in role_rows:
         person_name = r.person.name_ru if r.person else None
         if r.is_character:
             chars.append({"name": r.character_name, "role": r.character_role,
-                          "va": person_name, "img": r.character_photo})
+                          "va": person_name, "img": r.character_photo,
+                          "vaId": r.person_id})
         else:
             cast.append({"name": person_name or r.character_name, "role": r.character_role,
-                         "img": r.character_photo or (r.person.photo_url if r.person else None)})
+                         "img": r.character_photo or (r.person.photo_url if r.person else None),
+                         "id": r.person_id})
 
     seasons = [{
         "n": s.number, "year": s.year, "tag": s.tag, "count": s.episode_count,
@@ -485,6 +540,16 @@ async def space_person(db, person_id: int, mode: str = "people") -> dict:
     p = await db.get(Person, person_id)
     if not p:
         raise ApiError("not_found", "Персона не найдена", 404)
+
+    # карточка актёра из Кинопоиска: факты, рост, дата и место рождения
+    # (v1 /staff/{id}) — лениво, один раз, дальше из БД
+    try:
+        from app.services.kinopoisk_extras import ensure_person_details
+
+        await ensure_person_details(db, p)
+    except Exception as ex:  # noqa: BLE001 — страница персоны не должна падать
+        log.info("[person] карточка Кинопоиска не получена: %s", ex)
+
     result = await db.execute(
         select(Role).where(Role.person_id == p.id).order_by(asc(Role.position))
     )
