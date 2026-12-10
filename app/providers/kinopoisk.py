@@ -1,17 +1,26 @@
 """Kinopoisk Unofficial API: метаданные фильмов/сериалов + люди.
 
-Поддерживает ПУЛ ключей (KINOPOISK_TOKEN через запятую): при 402 (дневной
-лимит исчерпан) или 429 ключ помечается исчерпанным до завтра и запрос
-повторяется следующим. Внешние ID Кинопоиска — главный идентификатор
-тайтлов сайта (решение пользователя: 95.8% старого каталога уже с kp-id).
+Поддерживает ПУЛЫ ключей (как site_keys/builder_keys в api_keys.json старой
+версии): сначала ротация site-ключей, при исчерпании (402 — дневной лимит,
+429) — аварийный фолбэк на builder-ключи. Внешние ID Кинопоиска — главный
+идентификатор тайтлов сайта (решение пользователя: 95.8% старого каталога
+уже с kp-id).
+
+normalize_film() приводит карточки v2.1 (search-by-keyword, поле filmId,
+жанры/страны бывают строками) и v2.2 (films/{id}, kinopoiskId) к одному
+плоскому виду — на нём строится запись новых тайтлов в БД
+(services/kinopoisk_search.py).
 """
 import asyncio
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.core.errors import ApiError
 from app.providers.base import Provider, RateLimiter
 
 BASE = "https://kinopoiskapiunofficial.tech/api"
+
+# типы Кинопоиска, которые считаем сериальными
+_KP_SERIAL_TYPES = {"TV_SERIES", "TV_SHOW", "MINI_SERIES", "SERIES"}
 
 
 class _KeyState:
@@ -24,6 +33,97 @@ class _KeyState:
         return not (self.exhausted_until and self.exhausted_until > datetime.now(timezone.utc))
 
 
+def _to_float(value) -> float | None:
+    """Рейтинг Кинопоиска бывает числом и строкой («8.5»/«null»)."""
+    if value in (None, "", "null", 0, "0", "0.0"):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if 0 < v <= 10 else None
+
+
+def _parse_year(value) -> int | None:
+    if value in (None, "", "null", "—", "null, null"):
+        return None
+    text = str(value)
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) >= 4:
+        return int(digits[:4])
+    return None
+
+
+def _parse_length(value) -> int | None:
+    """filmLength: «02:32» / «2:32:00» / 152 (минуты)."""
+    if value in (None, "", "null"):
+        return None
+    text = str(value).strip()
+    parts = text.split(":")
+    try:
+        if len(parts) == 1:
+            minutes = int(float(parts[0]))
+        elif len(parts) == 2:
+            minutes = int(parts[0]) * 60 + int(parts[1])
+        else:
+            minutes = int(parts[0]) * 60 + int(parts[1]) + int(parts[2]) // 60
+    except (TypeError, ValueError):
+        return None
+    return minutes if minutes > 0 else None
+
+
+def _parse_age(item: dict) -> str | None:
+    """mpaa («pg», «r») либо ratingAgeLimits («age16») → «16+»."""
+    mpaa = (item.get("ratingMpaa") or "").strip() if isinstance(item.get("ratingMpaa"), str) else None
+    if mpaa:
+        return mpaa.upper()
+    limits = item.get("ratingAgeLimits")
+    if isinstance(limits, str) and limits.strip().lower().startswith("age"):
+        digits = "".join(ch for ch in limits if ch.isdigit())
+        if digits:
+            return f"{digits}+"
+    return None
+
+
+def _split_names(item: dict, key: str) -> list[str]:
+    """Жанры/страны: v2.2 отдаёт массивами объектов, v2.1 — строкой
+    «фантастика, драма» (и то и другое бывает одновременно)."""
+    out: list[str] = []
+    for entry in item.get(key) or []:
+        if isinstance(entry, dict):
+            value = entry.get("genre") or entry.get("country") or entry.get("name")
+        else:
+            value = entry
+        value = str(value or "").strip()
+        if value and value not in out:
+            out.append(value)
+    single = item.get("genre" if key == "genres" else "country")
+    if isinstance(single, str):
+        for value in (v.strip() for v in single.split(",")):
+            if value and value not in out:
+                out.append(value)
+    return out
+
+
+def kp_kind(item: dict, genres: list[str] | None = None) -> str:
+    """Тип Кинопоиска + жанры → kind каталога (film|serial|anime|cartoon).
+
+    У Кинопоиска аниме и мультфильмы — жанры, а не типы (как в старом
+    каталоге, см. services/normalize.py::coarse_type).
+    """
+    if genres is None:
+        genres = _split_names(item, "genres")
+    genres_lower = {g.lower() for g in genres}
+    if "аниме" in genres_lower or "anime" in genres_lower:
+        return "anime"
+    t = str(item.get("type") or "").upper()
+    if t in _KP_SERIAL_TYPES:
+        return "serial"
+    if "мультфильм" in genres_lower:
+        return "cartoon"
+    return "film"
+
+
 class KinopoiskProvider(Provider):
     name = "kinopoisk"
     base_url = BASE
@@ -31,16 +131,24 @@ class KinopoiskProvider(Provider):
     def __init__(self):
         from app.core.config import get_settings
         super().__init__()
-        keys = get_settings().kinopoisk_keys
-        if not keys:
-            raise ApiError("no_token", "KINOPOISK_TOKEN не задан в .env", 503)
-        self._keys = [_KeyState(k) for k in keys]
+        cfg = get_settings()
+        site = cfg.kinopoisk_keys
+        builder = cfg.kinopoisk_builder_keys
+        if not site and not builder:
+            raise ApiError(
+                "no_token",
+                "Ключи Кинопоиска не заданы (api_keys.json / keys.json / KINOPOISK_TOKEN)",
+                503,
+            )
+        # сначала сайт, builder — только когда site-ключи исчерпаны
+        self._site = [_KeyState(k) for k in site]
+        self._builder = [_KeyState(k) for k in builder]
         self._idx = 0
         self.limiter = RateLimiter(rps=0.5)  # вежливо к бесплатному тарифу
 
     async def _request(self, path: str, params: dict | None = None) -> dict:
         last_error: ApiError | None = None
-        for _ in range(len(self._keys)):
+        for _ in range(len(self._site) + len(self._builder)):
             key = self._pick()
             if key is None:
                 break
@@ -62,20 +170,32 @@ class KinopoiskProvider(Provider):
         raise last_error or ApiError("no_token", "kinopoisk: нет доступных ключей", 503)
 
     def _pick(self) -> _KeyState | None:
-        for _ in range(len(self._keys)):
-            key = self._keys[self._idx % len(self._keys)]
-            self._idx += 1
-            if key.available:
-                return key
+        """Очередной доступный ключ: пул сайта, при исчерпании — builder."""
+        for pool in (self._site, self._builder):
+            if not pool:
+                continue
+            for _ in range(len(pool)):
+                key = pool[self._idx % len(pool)]
+                self._idx += 1
+                if key.available:
+                    return key
         return None
 
     # ---------- эндпоинты ----------
 
     async def film(self, kp_id: int | str) -> dict:
+        """Карточка по kinopoisk id (v2.2 /films/{id}) — полная карточка."""
         return await self._request(f"/v2.2/films/{kp_id}")
 
     async def search(self, query: str, page: int = 1) -> dict:
+        """Сырой ответ поиска по ключевому слову (v2.1)."""
         return await self._request("/v2.1/films/search-by-keyword", {"keyword": query, "page": page})
+
+    async def search_films(self, keyword: str, page: int = 1) -> list[dict]:
+        """Список карточек поиска по ключевому слову (films[])."""
+        data = await self.search(keyword, page)
+        items = data.get("films") or data.get("items") or []
+        return [x for x in items if isinstance(x, dict)]
 
     async def seasons(self, kp_id: int | str) -> list[dict]:
         data = await self._request(f"/v2.2/films/{kp_id}/seasons")
@@ -87,25 +207,63 @@ class KinopoiskProvider(Provider):
     async def similars(self, kp_id: int | str) -> dict:
         return await self._request(f"/v2.2/films/{kp_id}/similars")
 
+    # ---------- нормализация ----------
+
+    @staticmethod
+    def normalize_film(f: dict) -> dict:
+        """Карточка v2.1 search-by-keyword ИЛИ v2.2 films/{id} → плоский dict.
+
+        Отличия форматов: поиск отдаёт filmId и жанры/страны строками,
+        карточка — kinopoiskId и массивами; год бывает «2024», «2024–2026»,
+        null (у сериалов startYear/endYear).
+        """
+        if not isinstance(f, dict):
+            return {}
+        kp_id = f.get("kinopoiskId") or f.get("filmId") or f.get("kinopoisk_id") or f.get("id")
+        try:
+            kp_id = int(kp_id)
+        except (TypeError, ValueError):
+            kp_id = None
+
+        name_ru = (f.get("nameRu") or "").strip() or None
+        name_orig = (f.get("nameOriginal") or f.get("nameEn") or "").strip() or None
+        genres = _split_names(f, "genres")
+        countries = _split_names(f, "countries")
+        is_serial = str(f.get("type") or "").upper() in _KP_SERIAL_TYPES
+
+        rating_kp = _to_float(f.get("ratingKinopoisk"))
+        if rating_kp is None:
+            rating_kp = _to_float(f.get("rating"))
+        rating_imdb = _to_float(f.get("ratingImdb"))
+
+        description = (f.get("description") or f.get("shortDescription") or "").strip() or None
+
+        return {
+            "kinopoisk_id": kp_id,
+            "imdb_id": (f.get("imdbId") or "").strip() or None,
+            "name_ru": name_ru,
+            "name_orig": name_orig,
+            "name_en": (f.get("nameEn") or "").strip() or None,
+            "year": _parse_year(f.get("year") or f.get("startYear")),
+            "end_year": _parse_year(f.get("endYear")),
+            "kind": kp_kind(f, genres),
+            "is_serial": is_serial,
+            "rating_kp": rating_kp,
+            "rating_imdb": rating_imdb,
+            "rating_kp_votes": f.get("ratingKinopoiskVoteCount") or f.get("ratingVoteCount") or 0,
+            "rating_imdb_votes": f.get("ratingImdbVoteCount") or 0,
+            "poster": f.get("posterUrl") or f.get("posterUrlPreview") or None,
+            "cover": f.get("coverUrl") or None,
+            "description": description,
+            "short_description": (f.get("shortDescription") or "").strip() or None,
+            "genres": genres,
+            "countries": countries,
+            "age_rating": _parse_age(f),
+            "duration_min": _parse_length(f.get("filmLength")),
+            "slogan": (f.get("slogan") or "").strip() or None,
+        }
+
     @staticmethod
     def map_film(f: dict) -> dict:
-        """Карточка v2.2/films/{id} → плоский dict."""
-        return {
-            "kinopoisk_id": f.get("kinopoiskId"),
-            "imdb_id": f.get("imdbId"),
-            "title": f.get("nameRu"),
-            "title_orig": f.get("nameOriginal"),
-            "year": f.get("year"),
-            "type": f.get("type"),                      # FILM | TV_SERIES | ...
-            "rating_kp": f.get("ratingKinopoisk"),
-            "rating_imdb": f.get("ratingImdb"),
-            "poster": f.get("posterUrl"),
-            "cover": f.get("coverUrl"),
-            "description": f.get("description"),
-            "short_description": f.get("shortDescription"),
-            "genres": [g.get("genre") for g in (f.get("genres") or [])],
-            "countries": [c.get("country") for c in (f.get("countries") or [])],
-            "age_rating": f.get("ratingMpaa") or f.get("ratingAgeLimits"),
-            "duration": f.get("filmLength"),
-            "end_year": f.get("endYear"),
-        }
+        """Карточка v2.2/films/{id} → плоский dict (совместимость)."""
+        return KinopoiskProvider.normalize_film(f)

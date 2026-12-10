@@ -25,7 +25,10 @@ copy .env.example .env
   Без Docker: обычный установленный PostgreSQL (README, «Вариант A»).
   С Docker: `docker compose up -d`. Адрес один и тот же;
 - `KINOPOISK_TOKEN` — один или несколько ключей через запятую (не обязательно
-  для импорта, нужно для гидратора);
+  для импорта, нужно для полноценного поиска — external search и гидратор);
+- ключи можно не в .env: поддерживается старый `api_keys.json` со старого
+  сайта (kinopoisk_unofficial.site_keys/builder_keys, poiskkino, tmdb,
+  google — см. keys.example.json) и новый `keys.json`;
 - остальное — по желанию (Kodik работает без токена).
 
 Проверка: `.venv\Scripts\python -m pytest tests -q` — все тесты зелёные

@@ -314,6 +314,13 @@ def test_kinopoisk_map_film():
     }
     m = KinopoiskProvider.map_film(f)
     assert m["kinopoisk_id"] == 749374
-    assert m["title"] == "Атака титанов"
-    assert m["type"] == "TV_SERIES"
+    assert m["name_ru"] == "Атака титанов"
+    assert m["name_orig"] == "Shingeki no kyojin"
+    # аниме у Кинопоиска — жанр, а не тип; сериальная запись → is_serial
+    assert m["kind"] == "anime"
+    assert m["is_serial"] is True
     assert m["genres"] == ["аниме", "драма"]
+    assert m["countries"] == ["Япония"]
+    assert m["imdb_id"] == "tt2560140"
+    assert m["rating_kp"] == 8.7
+    assert m["poster"] == "https://x/p.jpg"

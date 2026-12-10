@@ -12,6 +12,7 @@ from sqlalchemy import String, and_, asc, desc, func, or_, select, text
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DbDep, OptionalUser
+from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.core.pagination import Page
 from app.models.catalog import (
@@ -22,6 +23,9 @@ from app.models.manga import MANGA_KIND_RU, MangaTitle
 from app.models.players import WatchProgress
 from app.models.social import Collection, ListStatus
 from app.services.normalize import normalize_title, score_name
+from app.services.kinopoisk_search import (
+    kinopoisk_search_items, kp_id_from_query, schedule_enrich, upsert_search_titles,
+)
 
 router = APIRouter(tags=["catalog"])
 
@@ -565,6 +569,11 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     в Python (точное/префикс/подстрока, иначе допуск на опечатки).
     Возвращает группы, как движок поиска фронта.
     Формат группы единый: {"count": N, "items": [...]}, в т.ч. для пустого q.
+
+    Полноценный поиск: если локально не нашлось — запрос уходит в Kinopoisk
+    Unofficial (search-by-keyword), найденные тайтлы ЗАПИСЫВАЮТСЯ в БД —
+    как /api/search/global старой версии. Без ключей/при ошибке внешнего
+    API поиск молча работает по локальной БД.
     """
     q = q.strip()
     empty_groups = {
@@ -680,6 +689,35 @@ async def search(q: str, db: DbDep, user: OptionalUser, full: bool = False, page
     # берём фактический размер выдачи, чтобы count не спорил с items
     # (фронт рисует «Показать все N»)
     total_titles = max(total_titles, len(title_rows))
+
+    # ---- внешний поиск Кинопоиска: новые тайтлы сразу пишутся в БД ----
+    # Перенос search/global старой версии: если локально не нашлось (или
+    # нашлось мало) — спрашиваем Kinopoisk Unofficial (поиск по ключевому
+    # слову, карточка по ID для ссылок kinopoisk.ru/film/…), результаты
+    # upsert'ом пишем в БД (так у тайтла появляются страница, плееры,
+    # mylist). Кэш в cache_entries бережёт квоту 500 запросов/сут.
+    # kp-id/ссылка уже найдена локально — наружу не ходим.
+    cfg = get_settings()
+    if (
+        cfg.search_external
+        and len(q) >= cfg.search_external_min_len
+        and not (ext_ids and kp_id_from_query(q))
+    ):
+        try:
+            ext_items = await kinopoisk_search_items(q, db)
+        except Exception:  # noqa: BLE001 — внешний поиск не роняет локальный
+            ext_items = []
+        if ext_items:
+            ext_titles, created, new_cards = await upsert_search_titles(db, ext_items)
+            if ext_titles:
+                seen_ext = {t.id for t in title_rows}
+                for t in ext_titles:  # в порядке релевантности Кинопоиска
+                    if t.id not in seen_ext:
+                        seen_ext.add(t.id)
+                        title_rows.append(t)
+                total_titles = max(total_titles, len(title_rows))
+            if new_cards:
+                schedule_enrich(new_cards)  # фоном добираем полные карточки
 
     start = (page - 1) * limit if full else 0
     page_titles = title_rows[start:start + limit]

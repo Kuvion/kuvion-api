@@ -62,7 +62,7 @@ Interactive-документация: `/api/docs` (Swagger).
 | GET | `/titles/{id}/people` | `{chars[], castPeople[]}` |
 | GET | `/titles/by-external/{source}/{value}` | резолв по внешнему ID (kinopoisk, shikimori, imdb, …) |
 | GET | `/titles/by-key/{key}` | резолв по любому ключу: числовой id, старый canonical_id (`kp:258621`, `title:западня:1950`), название |
-| GET | `/search?q=` | единый поиск: названия, внешние ID (в т.ч. ссылки Кинопоиска/Shikimori), персоны, подборки. Опечатки: при пустой подстроке — pg_trgm `word_similarity` (запрос против наилучшего названия в блобе, порог 0.5): «сверхестественное» без ъ находит «Сверхъестественное» |
+| GET | `/search?q=` | единый поиск: названия, внешние ID (в т.ч. ссылки Кинопоиска/Shikimori), персоны, подборки. Опечатки: при пустой подстроке — pg_trgm `word_similarity` (запрос против наилучшего названия в блобе, порог 0.5): «сверхестественное» без ъ находит «Сверхъестественное». **Полноценный поиск**: если локально не нашлось — запрос уходит в Kinopoisk Unofficial (search-by-keyword; ссылка/gолый ID → карточка по ID), найденные тайтлы ЗАПИСЫВАЮТСЯ в БД (slug `kp:<id>` + внешний kinopoisk/imdb ID + жанры/страны/рейтинги) — как /api/search/global старой версии. Кэш в cache_entries (12 ч, «пусто» — 20 мин), полные карточки — фоновый добор `/v2.2/films/{id}`. Без ключей/при ошибке API поиск молча работает по локальной БД |
 | GET | `/genres`, `/countries` | справочники с количеством |
 | GET | `/schedule` | сетка недели (локальные слоты) |
 | GET | `/schedule/anilibria` | неделя AniLiberty Пн–Вс: `{days[{key,label,date,isToday,items}], yesterday, today, tomorrow}` — формат старой версии; у items[i] — поля релиза + `matchedId` (наш titles.id, если склеен с каталогом) + `card`. Кэш — `anilibria_cache_ttl_min` (30 мин) |

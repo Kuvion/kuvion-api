@@ -1,25 +1,40 @@
-"""Kuvion API — конфигурация: .env + keys.json (один файл со всеми ключами).
+"""Kuvion API — конфигурация: .env + файлы ключей.
 
-Приоритет (что важнее): keys.json → переменные окружения / .env → дефолты.
+Приоритет (что важнее): keys.json → api_keys.json → переменные окружения /
+.env → дефолты.
 
-keys.json лежит в корне репозитория (в git не попадает, см. .gitignore).
-Формат — см. keys.example.json:
-    {
-      "kinopoisk": ["ключ1", "ключ2"],
-      "kodik": "",
-      "github": "github_pat_...",
-      "google_client_id": "",
-      "google_client_secret": ""
-    }
+Оба файла лежат в корне репозитория (в git не попадают, см. .gitignore):
+  • keys.json     — новый формат, см. keys.example.json:
+      {"kinopoisk": ["ключ1", "ключ2"], "kodik": "", "tmdb": "...", ...}
+  • api_keys.json — СТАРЫЙ формат old-version-backend: файл со всеми
+      ключами можно просто скопировать со старого сайта:
+      {"kinopoisk_unofficial": {"site_keys": [...], "builder_keys": [...]},
+       "poiskkino": {"site_keys": [...], "builder_keys": [...]},
+       "tmdb": "...", "google": {"client_id": "...", "client_secret": "..."},
+       "admin": {...}, "telegram": {...}, "limits": {...}}
+      Пулы ключей как на старой версии: site_keys — сайт (поиск, карточки),
+      builder_keys — отдельный пул сборщика каталога (не ест лимиты сайта;
+      на новом бекенде используется как аварийный фолбэк, когда site-ключи
+      исчерпаны). admin/telegram/limits игнорируются.
 """
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent.parent.parent  # корень kuvion-api
-KEYS_FILE = ROOT / "keys.json"
+
+
+def _keys_file() -> Path:
+    """keys.json (новый формат) — путь можно переопределить KEYS_FILE."""
+    return Path(os.getenv("KEYS_FILE") or ROOT / "keys.json")
+
+
+def _legacy_keys_file() -> Path:
+    """api_keys.json (старый формат) — как на old-version-backend."""
+    return Path(os.getenv("API_KEYS_FILE") or ROOT / "api_keys.json")
 
 # ключ в keys.json → поле настроек (пустые значения игнорируются)
 KEYS_MAP = {
@@ -37,14 +52,18 @@ KEYS_MAP = {
 }
 
 
-def _apply_keys_json(values: dict) -> None:
-    """Дописывает в values ключи из keys.json (если файл есть и читается)."""
+def _read_json_keys(path: Path) -> dict:
+    """Прочитать JSON-файл ключей; пустой dict при отсутствии/ошибке."""
     try:
-        data = json.loads(KEYS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return
-    if not isinstance(data, dict):
-        return
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _flat_keys(data: dict) -> dict:
+    """Новый формат keys.json: плоский словарь ключ → значение."""
+    out: dict[str, str] = {}
     for key, val in data.items():
         field = KEYS_MAP.get(str(key).strip().lower())
         if field is None or val in (None, "", []):
@@ -53,7 +72,58 @@ def _apply_keys_json(values: dict) -> None:
             val = ",".join(str(v).strip() for v in val if str(v).strip())
             if not val:
                 continue
-        values[field] = str(val).strip()
+        out[field] = str(val).strip()
+    return out
+
+
+def _legacy_keys(data: dict) -> dict:
+    """Старый формат api_keys.json (old-version-backend) → поля настроек.
+
+    См. _readme в самом файле: site_keys использует сайт, builder_keys —
+    отдельные ключи сборщика каталога, чтобы сборка не ела лимиты сайта.
+    Поля admin/telegram/limits новому бекенду не нужны — игнорируются.
+    """
+    out: dict[str, str] = {}
+
+    def join(values) -> str:
+        return ",".join(str(v).strip() for v in (values or []) if str(v).strip())
+
+    ku = data.get("kinopoisk_unofficial") or {}
+    if not isinstance(ku, dict):
+        ku = {}
+    if join(ku.get("site_keys")):
+        out["kinopoisk_token"] = join(ku.get("site_keys"))
+    if join(ku.get("builder_keys")):
+        out["kinopoisk_builder_token"] = join(ku.get("builder_keys"))
+
+    po = data.get("poiskkino") or {}
+    if not isinstance(po, dict):
+        po = {}
+    if join(po.get("site_keys")):
+        out["poiskkino_token"] = join(po.get("site_keys"))
+    if join(po.get("builder_keys")):
+        out["poiskkino_builder_token"] = join(po.get("builder_keys"))
+
+    if data.get("tmdb"):
+        out["tmdb_token"] = str(data["tmdb"]).strip()
+
+    google = data.get("google") or {}
+    if isinstance(google, dict):
+        if google.get("client_id"):
+            out["google_client_id"] = str(google["client_id"]).strip()
+        if google.get("client_secret"):
+            out["google_client_secret"] = str(google["client_secret"]).strip()
+
+    return out
+
+
+def _apply_keys_json(values: dict) -> None:
+    """Дописывает в values ключи из файлов: сначала api_keys.json (старый
+    формат), затем keys.json (новый формат важнее), оба — поверх env/.env."""
+    legacy = _legacy_keys(_read_json_keys(_legacy_keys_file()))
+    flat = _flat_keys(_read_json_keys(_keys_file()))
+    values.update(legacy)
+    values.update(flat)
 
 
 class Settings(BaseSettings):
@@ -92,7 +162,10 @@ class Settings(BaseSettings):
     kodik_token: str = ""            # пусто → публичный токен добывается автоматически
     kodik_base: str = "https://kodik-api.com"
     kodik_proxy: str = ""            # например http://127.0.0.1:7890, если kodik-api недоступен напрямую
-    kinopoisk_token: str = ""        # один или несколько ключей через запятую (пул с ротацией)
+    kinopoisk_token: str = ""        # site-ключи через запятую (пул с ротацией): поиск и карточки
+    kinopoisk_builder_token: str = ""  # builder-ключи (api_keys.json): аварийный фолбэк поиска
+    poiskkino_token: str = ""        # poiskkino (api_keys.json) — зарезервировано
+    poiskkino_builder_token: str = ""  # poiskkino builder — зарезервировано
     tmdb_token: str = ""             # TMDB (v3 api_key) — главная страница и наполнение каталога
     tmdb_base: str = "https://api.themoviedb.org/3"
     tmdb_language: str = "ru-RU"      # язык карточек TMDB
@@ -125,6 +198,17 @@ class Settings(BaseSettings):
     # рабочий HTTP-прокси, как у Kodik/TMDB:
     kinobox_proxy: str = ""          # например http://127.0.0.1:7890
 
+    # --- Полноценный поиск (Kinopoisk Unofficial) ---
+    # Внешний поиск + запись новых тайтлов в БД (как search/global старой
+    # версии). Ключи: kinopoisk_unofficial.site_keys из api_keys.json /
+    # keys.json / KINOPOISK_TOKEN. Без ключей поиск молча работает по БД.
+    search_external: bool = True
+    search_external_min_len: int = 2     # минимальная длина запроса для внешнего поиска
+    search_external_timeout: float = 6.0  # сек: сколько ждём Кинопоиск в запросе поиска
+    kp_search_cache_ttl_min: int = 720    # кэш сырой выдачи поиска, мин (12 ч)
+    kp_search_empty_ttl_min: int = 20     # «пустой ответ» кэшируем короче
+    kp_enrich_titles: bool = True         # фоновый добор полных карточек новых тайтлов
+
     # --- Кэш готовых сборок (таблица cache_entries) ---
     # Главная: собирается редко, раздаётся из сохранённого пула —
     # «раз в сутки», как просили; окно протухания (stale-while-revalidate):
@@ -140,7 +224,7 @@ class Settings(BaseSettings):
     modules: str = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
 
     def __init__(self, **values):
-        # keys.json перекрывает переменные окружения/.env — один файл
+        # файлы ключей перекрывают переменные окружения/.env — один файл
         # со всеми ключами, как на старой версии сайта
         _apply_keys_json(values)
         super().__init__(**values)
@@ -159,7 +243,13 @@ class Settings(BaseSettings):
 
     @property
     def kinopoisk_keys(self) -> list[str]:
+        """Site-ключи Кинопоиска (пул сайта, как site_keys старой версии)."""
         return [k.strip() for k in self.kinopoisk_token.split(",") if k.strip()]
+
+    @property
+    def kinopoisk_builder_keys(self) -> list[str]:
+        """Builder-ключи Кинопоиска (отдельный пул сборщика каталога)."""
+        return [k.strip() for k in self.kinopoisk_builder_token.split(",") if k.strip()]
 
 
 @lru_cache

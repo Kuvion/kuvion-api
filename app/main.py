@@ -84,6 +84,11 @@ async def lifespan(_app: FastAPI):
 
     await close_providers()
 
+    # провайдер Кинопоиска (полноценный поиск) — тоже свой HTTP-клиент
+    from app.services.kinopoisk_search import close_provider as close_kinopoisk
+
+    await close_kinopoisk()
+
 
 def create_app() -> FastAPI:
     cfg = get_settings()

@@ -15,6 +15,9 @@ venv/
 # Один файл со всеми ключами (см. keys.example.json) — не в git
 keys.json
 
+# Старый формат ключей (old-version-backend): site_keys/builder_keys — не в git
+api_keys.json
+
 # Базы данных
 *.db
 *.db-journal
