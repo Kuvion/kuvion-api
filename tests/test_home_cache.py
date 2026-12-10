@@ -62,7 +62,7 @@ async def run() -> None:
             sm = get_sessionmaker()
             async with sm() as db:
                 row = await db.scalar(select(CacheEntry).where(
-                    CacheEntry.key == "spaces_home_v1"))
+                    CacheEntry.key == "spaces_home_v2"))
                 assert row is not None, "сборка должна сохраниться в cache_entries"
                 assert row.payload["hero"], "в кэше должен лежать hero"
 
@@ -76,7 +76,7 @@ async def run() -> None:
             async with sm() as db:
                 stale_time = datetime.now(timezone.utc) - timedelta(days=3)
                 await db.execute(update(CacheEntry).where(
-                    CacheEntry.key == "spaces_home_v1").values(updated_at=stale_time))
+                    CacheEntry.key == "spaces_home_v2").values(updated_at=stale_time))
                 await db.commit()
 
             r3 = await client.get("/api/v1/spaces/home")  # старая, немедленно
@@ -84,7 +84,7 @@ async def run() -> None:
             await asyncio.sleep(0.6)                      # фоновая пересборка
             async with sm() as db:
                 row = await db.scalar(select(CacheEntry.updated_at).where(
-                    CacheEntry.key == "spaces_home_v1"))
+                    CacheEntry.key == "spaces_home_v2"))
                 if row.tzinfo is None:                   # SQLite отдаёт наивный datetime
                     row = row.replace(tzinfo=timezone.utc)
                 assert row > stale_time, "фоновая пересборка не обновила кэш"
@@ -92,7 +92,7 @@ async def run() -> None:
             # совсем старая (>7 дней) — тоже отдаётся, пересборка в фоне
             async with sm() as db:
                 await db.execute(update(CacheEntry).where(
-                    CacheEntry.key == "spaces_home_v1").values(
+                    CacheEntry.key == "spaces_home_v2").values(
                         updated_at=datetime.now(timezone.utc) - timedelta(days=30)))
                 await db.commit()
             r4 = await client.get("/api/v1/spaces/home")

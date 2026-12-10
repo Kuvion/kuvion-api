@@ -223,7 +223,7 @@ async def _home_build(db) -> dict:
 # главная собирается редко (home_cache_ttl_min, по умолчанию сутки) и
 # раздаётся из сохранённого пула — как home_v5 в старой версии; замок не
 # даёт параллельных сборок (запрос пользователя + фоновое обновление)
-HOME_CACHE_KEY = "spaces_home_v1"
+HOME_CACHE_KEY = "spaces_home_v2"
 _home_rebuild_lock = asyncio.Lock()
 
 

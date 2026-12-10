@@ -240,7 +240,7 @@ async def run():
                     # чистим ТОЛЬКО ключ главной: негативный кэш «нет на КП»
                     # (home_kp_neg:*) живёт в той же таблице и должен выжить
                     await db.execute(delete(CacheEntry).where(
-                        CacheEntry.key == "spaces_home_v1"))
+                        CacheEntry.key == "spaces_home_v2"))
                     await db.commit()
                     from app.services.home_feed import build_tmdb_rows
 
