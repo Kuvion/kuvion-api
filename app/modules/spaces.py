@@ -74,6 +74,9 @@ def space_card(t: Title, status: str | None = None) -> dict:
         "poster": t.poster_url,
         "wide": wide[0] if wide else None,
         "wideList": wide,
+        # первые кадры ленты «Кадры» — их показывает всплывающее
+        # превью карточки (как на странице тайтла), без запросов к API
+        "shots": (t.stills or [])[:4],
         "isNew": t.is_new,
         "ongoing": t.release_status == "ongoing",
         "pop": t.popularity,
@@ -417,14 +420,25 @@ async def space_title(db, user, key: str = "") -> dict:
         except Exception as ex:  # noqa: BLE001
             log.info("[title] хронология Кинопоиска не собрана: %s", ex)
 
-    similar = list(await db.scalars(
-        select(Title)
-        .options(selectinload(Title.genres), selectinload(Title.countries))
-        .where(Title.kind == t.kind, Title.id != t.id,
-               or_(Title.vote_count > 0, Title.rating.is_not(None)))
-        .order_by(func.coalesce(Title.rating, 0).desc(),
-                  func.coalesce(Title.vote_count, 0).desc(), Title.id).limit(7)
-    ))
+    similar: list[Title] = []
+    # похожее — с Кинопоиска (extra["kp_similars"], собирает
+    # kinopoisk_extras — как similars старой версии); пусто → фолбэк
+    # на внутренний подбор по жанрам/рейтингам из каталога
+    try:
+        from app.services.kinopoisk_extras import kp_similar_items
+
+        similar = await kp_similar_items(db, t)
+    except Exception as ex:  # noqa: BLE001
+        log.info("[title] похожее Кинопоиска не собрано: %s", ex)
+    if not similar:
+        similar = list(await db.scalars(
+            select(Title)
+            .options(selectinload(Title.genres), selectinload(Title.countries))
+            .where(Title.kind == t.kind, Title.id != t.id,
+                   or_(Title.vote_count > 0, Title.rating.is_not(None)))
+            .order_by(func.coalesce(Title.rating, 0).desc(),
+                      func.coalesce(Title.vote_count, 0).desc(), Title.id).limit(7)
+        ))
     related_ids = {x.id for x in related}
     related.extend(x for x in similar if x.id not in related_ids)
 

@@ -55,9 +55,10 @@ Interactive-документация: `/api/docs` (Swagger).
 |---|---|---|
 | GET | `/titles` | список с фильтрами: `kind` (film,serial,anime,cartoon — через запятую), `genre`, `exclude_genre`, `country`, `era` (2020/2010/2000/old), `rating_min`, `rating_low`, `status`, `year`, `q`, `sort` (pop,rating,new,year,alpha), `franchise`, `random_pick`, `page`, `limit` |
 | GET | `/titles/random` | случайная карточка (`kind` опционально) |
-| GET | `/titles/{id}` | полная карточка: + wideList, stills, ratings, externalIds, сезоны, статус/прогресс пользователя (кадры/актёры/хронология — тот же ленивый Кинопоиск-сбор) |
+| GET | `/titles/{id}` | полная карточка: + wideList, stills, ratings, externalIds, сезоны, статус/прогресс пользователя (кадры/актёры/хронология/похожее — тот же ленивый Кинопоиск-сбор) |
 | GET | `/titles/{id}/chronology` | таймлайн: франшиза (аниме-каталог) ИЛИ приквелы/сиквелы Кинопоиска `[{t, kind, current}]` (`kind`: «Сезон 2» / «Сиквел» / «Приквел» / …) |
-| GET | `/titles/{id}/similar` | похожие |
+| GET | `/titles/{id}/similar` | похожие: Кинопоиск `/similars` (цепочка `extra["kp_similars"]`, тайтлы записываются в каталог) → фолбэк — ручной подбор из БД |
+| GET | `/titles/{id}/preview` | лёгкая карточка `{id, title, wide, stills[8], trailer}` для всплывающего превью на карточках — только БД, внешние API не дёргаем |
 | GET | `/titles/{id}/seasons` | `[{n, year, tag, count, titles[]}]` — названия серий |
 | GET | `/titles/{id}/people` | `{chars[{name, role, va, vaId, img}], castPeople[{name, role, id, img}]}` — `id`/`vaId` — внутренние id персон (страницы актёров/сэйю) |
 | GET | `/titles/by-external/{source}/{value}` | резолв по внешнему ID (kinopoisk, shikimori, imdb, …) |

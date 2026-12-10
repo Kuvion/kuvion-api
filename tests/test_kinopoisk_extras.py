@@ -1,14 +1,20 @@
-"""Карточка тайтла из Кинопоиска: кадры, актёры, хронология + карточка актёра.
+"""Карточка тайтла из Кинопоиска: кадры, актёры, хронология, похожее + карточка актёра.
 
 Сеть не нужна: провайдер подменяется фейковым. Проверяется перенос
 механизма старой версии (kp-details):
   • кадры (/v2.2/films/{id}/images) пишутся в titles.stills и приходят
-    в пространство title;
+    в пространство title; у тайтлов без STILL-кадров срабатывает
+    фолбэк на WALLPAPER (у Токийского гуля и части аниме «кадры» на
+    Кинопоиске лежат именно там);
   • актёры (/v1/staff) пишутся в persons/roles: карточки актёров несут
     внутренний id (по нему открывается страница актёра), режиссёры — в facts;
   • приквелы/сиквелы (/v2.1 sequels_and_prequels): связанные тайтлы
     ЗАПИСЫВАЮТСЯ в каталог, цепочка — в extra["kp_chronology"], хронология
     приходит в пространство title и /titles/{id}/chronology;
+  • похожее (/v2.2 /films/{id}/similars): тайтлы записываются в БД,
+    цепочка — в extra["kp_similars"], ряд приходит в пространство title
+    и /titles/{id}/similar (фолбэк — ручной подбор из БД);
+  • лёгкий /titles/{id}/preview — кадры для всплывающего превью;
   • маркеры в extra["kp_extras"]: второй заход не ходит в API;
   • карточка актёра (/v1/staff/{id}): факты, день рождения — лениво,
     один раз, дальше из БД.
@@ -39,10 +45,20 @@ class FakeKP:
     """Провайдер с записанными ответами — кадры, актёры, хронология, актёр."""
 
     def __init__(self):
-        self.calls = {"images": 0, "staff": 0, "sequels": 0, "person": 0}
+        self.calls = {"images": 0, "staff": 0, "sequels": 0, "similars": 0, "person": 0}
 
     async def images(self, kp_id, img_type="STILL", page=1):
         self.calls["images"] += 1
+        if str(kp_id) == "902":
+            # сиквел: STILL пуст (как у части аниме на Кинопоиске),
+            # кадры есть только среди обоев — проверяем фолбэк типов
+            if img_type == "STILL":
+                return {"total": 0, "items": []}
+            if img_type == "WALLPAPER":
+                return {"total": 1, "items": [
+                    {"imageUrl": "https://img.kp/wp1.jpg",
+                     "previewUrl": "https://img.kp/wp1p.jpg"}]}
+            return {"total": 0, "items": []}
         return {"total": 2, "items": [
             {"imageUrl": "https://img.kp/still1.jpg", "previewUrl": "https://img.kp/still1p.jpg"},
             {"imageUrl": "https://img.kp/still2.jpg", "previewUrl": "https://img.kp/still2p.jpg"},
@@ -69,6 +85,17 @@ class FakeKP:
              "name_orig": None, "poster": "https://img.kp/903.jpg",
              "relation": "SEQUEL"},
         ]
+
+    async def similars(self, kp_id):
+        self.calls["similars"] += 1
+        return {"total": 2, "items": [
+            {"filmId": 911, "nameRu": "Звёздные войны", "nameEn": "Star Wars",
+             "nameOriginal": "Star Wars", "posterUrl": "https://img.kp/911.jpg",
+             "posterUrlPreview": "https://img.kp/911p.jpg", "relationType": "SIMILAR"},
+            {"filmId": 912, "nameRu": "Основание", "nameEn": "Foundation",
+             "nameOriginal": "Foundation", "posterUrl": "https://img.kp/912.jpg",
+             "posterUrlPreview": "https://img.kp/912p.jpg", "relationType": "SIMILAR"},
+        ]}
 
     async def person(self, staff_id):
         self.calls["person"] += 1
@@ -176,10 +203,24 @@ async def run():
                     assert person.photo_url == "https://img.kp/shal.jpg"
                 assert d["titles"], "родственные тайтлы не попали в словарь выдачи"
 
+                # похожее — с Кинопоиска (similars), в порядке выдачи
+                sims = d["similar"]
+                assert [s["title"] for s in sims] == ["Звёздные войны", "Основание"], sims
+                async with get_sessionmaker()() as db:
+                    star = (await db.execute(
+                        select(Title).where(Title.slug == "kp:911")
+                    )).scalar_one_or_none()
+                    assert star is not None, "похожий тайтл не записан в БД"
+                    base = (await db.execute(
+                        select(Title).where(Title.slug == "kp:301")
+                    )).scalar_one()
+                    assert (base.extra or {}).get("kp_similars") == ["911", "912"]
+
                 # ---------- 2) маркеры: второй заход не ходит в API ----------
                 r2 = await client.get("/api/v1/spaces/title", params={"id": "kp:301"})
                 assert r2.status_code == 200, r2.text
-                assert fake.calls == {"images": 1, "staff": 1, "sequels": 1, "person": 0}, fake.calls
+                assert fake.calls == {"images": 1, "staff": 1, "sequels": 1,
+                                      "similars": 1, "person": 0}, fake.calls
                 assert r2.json()["stills"] == d["stills"]
 
                 # ---------- 3) REST-эндпоинты — те же данные ----------
@@ -194,7 +235,26 @@ async def run():
                 assert r.json()["castPeople"][0]["name"] == "Тимоти Шаламе"
                 assert r.json()["castPeople"][0]["id"]
 
-                # ---------- 4) карточка актёра: факты, день рождения ----------
+                # похожее: REST-эндпоинт отдаёт цепочку Кинопоиска
+                r = await client.get(f"/api/v1/titles/{tid}/similar")
+                assert r.status_code == 200
+                assert [s["title"] for s in r.json()["items"]] == \
+                    ["Звёздные войны", "Основание"], r.text
+
+                # лёгкое превью: кадры для всплывающей панели на карточках
+                r = await client.get(f"/api/v1/titles/{tid}/preview")
+                assert r.status_code == 200
+                assert r.json()["stills"] == ["https://img.kp/still1.jpg",
+                                                "https://img.kp/still2.jpg"]
+                assert r.json()["id"] == tid
+
+                # ---------- 4) фолбэк кадров: STILL пуст → WALLPAPER ----------
+                r = await client.get("/api/v1/spaces/title", params={"id": "kp:902"})
+                assert r.status_code == 200, r.text
+                assert r.json()["stills"] == ["https://img.kp/wp1.jpg"], r.json()["stills"]
+                assert fake.calls["images"] == 3, fake.calls  # 301 STILL + 902 STILL и WALLPAPER
+
+                # ---------- 5) карточка актёра: факты, день рождения ----------
                 pid = cast[0]["id"]
                 r = await client.get("/api/v1/spaces/person", params={"id": pid, "mode": "people"})
                 assert r.status_code == 200, r.text

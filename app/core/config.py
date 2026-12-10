@@ -220,6 +220,14 @@ class Settings(BaseSettings):
     kp_extras_retry_days: int = 14       # через сколько переспрашивать «пусто»
     kp_extras_stills_max: int = 12       # кадров в ленте «Кадры»
     kp_extras_cast_max: int = 50         # актёров в persons/roles
+    # Типы изображений Кинопоиска для «Кадров» — по порядку, пока не
+    # найдётся непустой: у части тайтлов нет STILL-кадров, но есть обои;
+    # у части ключей не отмечен метод «Изображения» — тогда все типы
+    # мягко отвечают пусто (кадров не будет, пока галочка не включена
+    # на kinopoiskapiunofficial.tech).
+    kp_extras_stills_types: str = "STILL,WALLPAPER,SHOOTING"
+    kp_extras_stills_retry_days: int = 3  # «пустые» кадры перепроверяем чаще
+    kp_similars_max: int = 12             # «Похожее» с Кинопоиска (similars)
 
     # --- Кэш готовых сборок (таблица cache_entries) ---
     # Главная: собирается редко, раздаётся из сохранённого пула —

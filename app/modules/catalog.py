@@ -55,6 +55,9 @@ def title_card(t: Title) -> dict:
         "rating": _rating(t) or 0,
         "poster": t.poster_url,
         "wide": wide[0] if wide else None,
+        # первые кадры ленты «Кадры» — их показывает всплывающее
+        # превью карточки (как на странице тайтла), без запросов к API
+        "shots": (t.stills or [])[:4],
         "isNew": t.is_new,
         "ongoing": t.release_status == "ongoing",
         "pop": t.popularity,
@@ -467,16 +470,46 @@ async def chronology(title_id: int, db: DbDep):
 
 @router.get("/titles/{title_id}/similar")
 async def similar(title_id: int, db: DbDep, limit: int = 12):
-    await _load_title(db, title_id)
-    rows = await db.scalars(
-        select(Title)
-        .options(selectinload(Title.genres))
-        .join(SimilarTitle, SimilarTitle.similar_id == Title.id)
-        .where(SimilarTitle.title_id == title_id)
-        .order_by(asc(SimilarTitle.position))
-        .limit(limit)
-    )
-    return {"items": [title_card(t) for t in rows]}
+    """Похожие тайтлы: Кинопоиск (/similars, собирает kinopoisk_extras
+    в extra["kp_similars"]) → фолбэк — ручной подбор из БД."""
+    t = await _load_title(db, title_id)
+
+    items: list[Title] = []
+    try:  # похожее с Кинопоиска — как на старом сайте
+        from app.services.kinopoisk_extras import kp_similar_items
+
+        items = (await kp_similar_items(db, t))[:limit]
+    except Exception:  # noqa: BLE001 — фолбэк на внутренний подбор
+        items = []
+    if not items:
+        rows = await db.scalars(
+            select(Title)
+            .options(selectinload(Title.genres))
+            .join(SimilarTitle, SimilarTitle.similar_id == Title.id)
+            .where(SimilarTitle.title_id == title_id)
+            .order_by(asc(SimilarTitle.position))
+            .limit(limit)
+        )
+        items = list(rows)
+    return {"items": [title_card(t) for t in items]}
+
+
+@router.get("/titles/{title_id}/preview")
+async def title_preview(title_id: int, db: DbDep):
+    """Лёгкая карточка для всплывающего превью на карточках: кадры и
+    широкий кадр. Только БД — внешние API не дёргаем (квоту Кинопоиска
+    бережём), сбор кадров по-прежнему запускает открытие страницы тайтла."""
+    t = await db.get(Title, title_id)
+    if not t:
+        raise ApiError("not_found", "Тайтл не найден", 404)
+    wide = t.wide_urls or []
+    return {
+        "id": t.id,
+        "title": t.name_ru,
+        "wide": wide[0] if wide else None,
+        "stills": (t.stills or [])[:8],
+        "trailer": t.trailer_url,
+    }
 
 
 @router.get("/titles/{title_id}/seasons")

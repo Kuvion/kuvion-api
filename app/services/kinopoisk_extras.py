@@ -5,13 +5,18 @@
 и сохранял в БД, дальше страница читала из кэша.
 
 Здесь так же, но данные сразу пишутся в постоянные таблицы каталога:
-  • кадры  → titles.stills (v2.2 /films/{id}/images?type=STILL);
+  • кадры  → titles.stills (v2.2 /films/{id}/images): STILL, у пустых —
+    фолбэк на WALLPAPER/SHOOTING (на kinopoisk.ru «кадры» у части
+    тайтлов лежат именно там, а не в STILL);
   • актёры → persons + roles (v1 /staff?filmId=): карточки актёров на
     странице тайтла получают наши внутренние id — по ним открывается
     страница актёра (v1 /staff/{id} добирает факты, рост, день рождения);
   • хронология → v2.1 /films/{id}/sequels_and_prequels: связанные тайтлы
     ЗАПИСЫВАЮТСЯ в БД (как новые тайтлы поиска), а цепочка связей
-    сохраняется в titles.extra["kp_chronology"].
+    сохраняется в titles.extra["kp_chronology"];
+  • похожее → v2.2 /films/{id}/similars: как в старой версии
+    (main.py::api_kp_details — similars), тайтлы записываются в БД,
+    цепочка kp-id — в extra["kp_similars"].
 
 Экономия квоты (500 запросов/сут на ключ) — как в старой версии:
   • маркеры в titles.extra["kp_extras"]: собранное не переспрашиваем,
@@ -65,18 +70,27 @@ def title_kp_id(title: Title) -> str | None:
 
 
 def _marker_ok(state: dict, part: str) -> bool:
-    """True, если часть уже собрана (или пустой ответ ещё свеж — API не дёргаем)."""
+    """True, если часть уже собрана (или пустой ответ ещё свеж — API не дёргаем).
+
+    «Пустые» кадры перепроверяем чаще (kp_extras_stills_retry_days): у
+    Кинопоиска часть картинок приезжает не сразу, а у ключей метод
+    «Изображения» включают отдельной галочкой — после включения кадры
+    должны подтянуться быстро, не через kp_extras_retry_days.
+    """
     st = (state or {}).get(part)
     if not isinstance(st, dict) or not st.get("ts"):
         return False
     cfg = get_settings()
     if st.get("n", 0) > 0:
         return True  # успех — навсегда
-    try:  # «пусто» — пробуем снова через retry_days
+    retry = cfg.kp_extras_retry_days
+    if part == "stills":
+        retry = cfg.kp_extras_stills_retry_days
+    try:  # «пусто» — пробуем снова через retry
         age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(st["ts"])).days
     except (TypeError, ValueError):
         return False
-    return age_days < cfg.kp_extras_retry_days
+    return age_days < retry
 
 
 def _set_marker(state: dict, part: str, n: int) -> None:
@@ -90,15 +104,39 @@ async def _has_roles(db: AsyncSession, title_id: int) -> bool:
 
 
 async def _fetch_stills(provider, kp: str) -> list[str]:
-    """Кадры тайтла: v2.2 images?type=STILL — ссылки на полные картинки."""
+    """Кадры тайтла: v2.2 /films/{id}/images — ссылки на полные картинки.
+
+    Типы пробуем по порядку kp_extras_stills_types (STILL → WALLPAPER →
+    SHOOTING): у части тайтлов в STILL пусто, но есть обои/съёмки — лента
+    «Кадры» не должна пропадать. Первый непустой тип побеждает, дальше
+    квоту не жжём. Совсем пусто (частый случай — у ключа не включён метод
+    «Изображения» на kinopoiskapiunofficial.tech, API мягко отвечает
+    пусто) помечается маркером и перепроверяется чаще обычного.
+    """
     cfg = get_settings()
-    data = await asyncio.wait_for(provider.images(kp, "STILL"), timeout=cfg.kp_extras_timeout)
+    types = [t.strip().upper() for t in (cfg.kp_extras_stills_types or "").split(",") if t.strip()]
+    if not types:
+        types = ["STILL"]
     urls: list[str] = []
-    for it in (data.get("items") or []) if isinstance(data, dict) else []:
-        if isinstance(it, dict):
-            url = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
-            if url and url not in urls:
-                urls.append(url)
+    for img_type in types:
+        try:
+            data = await asyncio.wait_for(
+                provider.images(kp, img_type), timeout=cfg.kp_extras_timeout)
+        except Exception:  # noqa: BLE001 — тип не получен: пробуем следующий
+            continue
+        for it in (data.get("items") or []) if isinstance(data, dict) else []:
+            if isinstance(it, dict):
+                url = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
+                if url and url not in urls:
+                    urls.append(url)
+            if len(urls) >= cfg.kp_extras_stills_max:
+                break
+        if urls:
+            break  # первый непустой тип — хватит, квоту бережём
+    if not urls:
+        log.warning("[kp-extras] кадры kp:%s пусты во всех типах (%s) — "
+                    "если так у всех тайтлов, включите метод «Изображения» "
+                    "у ключа на kinopoiskapiunofficial.tech", kp, ",".join(types))
     return urls[:cfg.kp_extras_stills_max]
 
 
@@ -111,6 +149,27 @@ async def _fetch_staff(provider, kp: str) -> list[dict]:
 async def _fetch_sequels(provider, kp: str) -> list[dict]:
     cfg = get_settings()
     return await asyncio.wait_for(provider.sequels(kp), timeout=cfg.kp_extras_timeout)
+
+
+async def _fetch_similars(provider, kp: str) -> list[dict]:
+    """Похожие тайтлы: v2.2 /films/{id}/similars (как api_kp_details
+    старой версии — там similars сохранялись в детали карточки)."""
+    cfg = get_settings()
+    data = await asyncio.wait_for(provider.similars(kp), timeout=cfg.kp_extras_timeout)
+    out: list[dict] = []
+    for s in (data.get("items") or []) if isinstance(data, dict) else []:
+        if not isinstance(s, dict):
+            continue
+        fid = str(s.get("filmId") or "").strip()
+        if not fid:
+            continue
+        out.append({
+            "kinopoisk_id": int(fid) if fid.isdigit() else fid,
+            "name_ru": (s.get("nameRu") or "").strip() or None,
+            "name_orig": (s.get("nameEn") or s.get("nameOriginal") or "").strip() or None,
+            "poster": s.get("posterUrl") or s.get("posterUrlPreview") or None,
+        })
+    return out[:cfg.kp_similars_max]
 
 
 async def _find_person(db: AsyncSession, staff_id: str, name_ru: str | None,
@@ -237,8 +296,44 @@ async def _persist_sequels(db: AsyncSession, title: Title, seq: list[dict]) -> N
         title.extra = extra
 
 
+async def _persist_similars(db: AsyncSession, title: Title, sims: list[dict]) -> None:
+    """Похожие тайтлы: пишем в БД (полноценные карточки — страница,
+    плееры по kp-id), цепочку kp-id сохраняем в extra["kp_similars"].
+
+    Формат — как у сиквелов: upsert_search_titles консервативно
+    дозаполняет существующие и создаёт новые, полные карточки новых
+    тайтлов добираются фоном (schedule_enrich).
+    """
+    from app.services.kinopoisk_search import schedule_enrich, upsert_search_titles
+
+    own_kp = title_kp_id(title)
+    kps: list[str] = []
+    cards: list[dict] = []
+    for item in sims:
+        kp = str(item.get("kinopoisk_id") or "").strip()
+        if not kp or kp == own_kp or kp in kps:
+            continue
+        kps.append(kp)
+        cards.append({
+            "kinopoisk_id": int(kp) if kp.isdigit() else kp,
+            "name_ru": item.get("name_ru") or item.get("name_orig"),
+            "name_orig": item.get("name_orig"),
+            "poster": item.get("poster"),
+            "kind": title.kind,  # похожее сериала — сериалы, фильма — фильмы
+        })
+    if cards:
+        _, _, new_cards = await upsert_search_titles(db, cards)
+        if new_cards:
+            schedule_enrich(new_cards)  # фоном добираем полные карточки
+
+    if kps:  # пустая выдача цепочкой не считается — переспросим через retry_days
+        extra = dict(title.extra or {})
+        extra["kp_similars"] = kps
+        title.extra = extra
+
+
 async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
-    """Собрать недостающее для карточки тайтла (кадры/актёры/хронология).
+    """Собрать недостающее для карточки тайтла (кадры/актёры/хронология/похожее).
 
     Идемпотентно: собранное хранится в БД, повторные вызовы почти бесплатны
     (маркеры в extra). Возвращает множество ДОБЫЧЛЕННЫХ частей — если среди
@@ -267,7 +362,9 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
     need_staff = not await _has_roles(db, title.id) and not _marker_ok(state, "staff")
     need_seq = (not title.franchise_id and "kp_chronology" not in extra
                 and not _marker_ok(state, "sequels"))
-    if not (need_stills or need_staff or need_seq):
+    need_sims = ("kp_similars" not in extra
+                 and not _marker_ok(state, "similars"))
+    if not (need_stills or need_staff or need_seq or need_sims):
         return fetched
 
     _inflight.add(title.id)
@@ -277,6 +374,7 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
             _fetch_stills(provider, kp) if need_stills else _skip(),
             _fetch_staff(provider, kp) if need_staff else _skip([]),
             _fetch_sequels(provider, kp) if need_seq else _skip([]),
+            _fetch_similars(provider, kp) if need_sims else _skip([]),
             return_exceptions=True,
         )
 
@@ -310,6 +408,18 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
                     fetched.add("sequels")
                 except Exception as ex:  # noqa: BLE001 — запись сиквелов не рушит остальное
                     log.info("[kp-extras] хронология kp:%s не записана: %s", kp, ex)
+
+        if need_sims:
+            res = results[3]
+            if isinstance(res, BaseException):
+                log.info("[kp-extras] похожее kp:%s не получено: %s", kp, res)
+            elif isinstance(res, list):
+                try:
+                    await _persist_similars(db, title, res)
+                    _set_marker(state, "similars", len(res))
+                    fetched.add("similars")
+                except Exception as ex:  # noqa: BLE001 — запись похожих не рушит остальное
+                    log.info("[kp-extras] похожее kp:%s не записано: %s", kp, ex)
 
         if fetched:
             # extra перечитываем: _persist_sequels мог дописать kp_chronology
@@ -382,6 +492,37 @@ async def kp_chronology_items(
             "current": False,
         })
     return items, chain_titles
+
+
+async def kp_similar_items(db: AsyncSession, title: Title) -> list[Title]:
+    """Похожие тайтлы из extra["kp_similars"] (Кинопоиск, /similars) —
+    в порядке выдачи Кинопоиска. [] — коллекция ещё не собрана или
+    Кинопоиск дал пусто: вызывающий откатывается на внутренний подбор
+    (жанры/рейтинги из БД).
+    """
+    kps = (title.extra or {}).get("kp_similars") or []
+    if not isinstance(kps, list):
+        return []
+    kps = [str(k).strip() for k in kps if k]
+    if not kps:
+        return []
+
+    rows = await db.execute(
+        select(Title, ExternalId.value)
+        .join(ExternalId, ExternalId.title_id == Title.id)
+        .where(ExternalId.source == "kinopoisk", ExternalId.value.in_(kps))
+        .options(selectinload(Title.genres), selectinload(Title.countries))
+    )
+    by_kp = {value: t for t, value in rows}
+
+    out: list[Title] = []
+    seen: set[int] = set()
+    for kp in kps:
+        t = by_kp.get(kp)
+        if t is not None and t.id not in seen:
+            seen.add(t.id)
+            out.append(t)
+    return out
 
 
 async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
