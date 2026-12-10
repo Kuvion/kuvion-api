@@ -52,7 +52,19 @@
      страница сама спрашивает зеркала Kinobox по ID Кинопоиска/IMDb
      из ответа /players (extIds) или карточки тайтла (TP.kp/TP.imdb):
      зеркала — параллельно, таймаут 7с на зеркало (AbortController),
-     побеждает первый успешный ответ; CORS у API агрегатора открыт. */
+     побеждает первый успешный ответ; CORS у API агрегатора открыт.
+   v10 (Alloha первым — как в старой версии, 2026-12-11):
+   • ПЕРВЫЙ ИСТОЧНИК — Alloha, если он есть у тайтла: раньше при
+     открытии первым включался Anilibria. Причин было две: (а) выбор
+     источника хранился в ОБЩЕМ ключе localStorage (kuvion_player_v1)
+     и выбранный на любом аниме Anilibria всплывал у всех остальных
+     тайтлов — теперь выбор хранится ОТДЕЛЬНО для каждого тайтла
+     (страница задаёт PLAYER_KEY='kuvion_player_v1_<id>'); (б) браузерный
+     фолбэк агрегатора дописывал Alloha в конец списка — ПОСЛЕ Anilibria.
+     Теперь список сортируется по приоритету Alloha → Kodik → любой
+     доступный — как в старой версии сайта;
+   • превью-панель карточки показывает КАДРЫ тайтла (t.shots — первые
+     кадры его ленты «Кадры»), а не только широкий кадр/постер. */
 (function(){
   if(KuvionData.mode!=='live')return;
   if(!TP||!TP.id)return;
@@ -652,7 +664,12 @@
   pvFill=function(t){
     pvFillDemo(t);
     var wides=(t.wideList&&t.wideList.length?t.wideList:[t.wide,t.wide2,t.wide3,t.wide4]).filter(Boolean);
-    var shots=wides.length>=2?wides:wides.concat(t.poster).filter(Boolean);
+    /* v10: кадры тайтла с бэкенда (t.shots — первые из его ленты «Кадры»):
+       превью показывает их так же, как страница тайтла; дубли широких
+       кадров отсеиваем; постер — только когда ничего другого нет */
+    var stills=(t.shots||[]).filter(function(s){return s&&wides.indexOf(s)<0;}).slice(0,4);
+    var shots=wides.concat(stills);
+    if(shots.length<2)shots=shots.concat(t.poster).filter(Boolean);
     PVD.media=shots.map(s=>({kind:'shot',src:s}));
     var strip=$('#pvThumbs');
     if(PVD.media.length){
@@ -706,8 +723,22 @@
         if(cnt>0)SEASONS.push({n:n,year:null,tag:null,count:cnt,titles:[]});
       });
     });
+    /* v10: приоритет источников — Alloha → Kodik → любой доступный
+       (как в старой версии). Сервер уже сортирует так список, но
+       браузерный фолбэк агрегатора (kbMerge) дописывает свои пункты
+       в КОНЕЦ после anilibria — сортируем ещё раз тут, чтобы первый
+       источник списка всегда был Alloha, когда он есть */
+    var PRIO=['alloha','kodik','anilibria','veoveo','collaps','videoseed','turbo','gencit'];
+    liveItems.sort(function(a,b){
+      var ia=PRIO.indexOf(a.id),ib=PRIO.indexOf(b.id);
+      if(ia<0)ia=PRIO.length;if(ib<0)ib=PRIO.length;
+      return ia-ib;
+    });
     srcPool=liveItems.map(function(it){return it.id;});
-    if(srcPool.indexOf(VW.src)<0)VW.src=srcPool[0];
+    /* v10: сохранённый выбор — только если у ЭТОГО тайтла источник жив;
+       иначе — первый по приоритету (обычно Alloha), а не Anilibria
+       «по привычке» из старого общего ключа, как было раньше */
+    if(srcPool.indexOf(VW.src)<0)VW.src=srcPool[0]||null;
     var nums=SRC_SEASONS[VW.src]||[];
     if(nums.length){
       if(nums.indexOf(VW.season)<0)VW.season=nums[0];
