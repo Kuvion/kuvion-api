@@ -17,7 +17,9 @@ import json
 import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test-smoke.db"
-os.environ["MODULES"] = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
+os.environ["MODULES"] = (
+    "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus,admin"
+)
 os.environ["SECRET_KEY"] = "test-secret"
 # изолируемся от api_keys.json/keys.json разработчика (тесты со своей конфигурацией)
 _HERE = os.path.dirname(os.path.abspath(__file__))

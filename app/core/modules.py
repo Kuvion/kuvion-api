@@ -19,6 +19,7 @@ MODULE_REGISTRY: dict[str, str] = {
     "collections": "app.modules.collections",
     "manga": "app.modules.manga",
     "plus": "app.modules.plus",
+    "admin": "app.modules.admin",
 }
 
 

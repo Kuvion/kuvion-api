@@ -312,7 +312,45 @@ async def space_home(db, user) -> dict:
         else:
             # первый запуск — собираем сейчас и сохраняем
             payload = await _home_rebuild_locked()
+    await _home_patch_shots(db, payload)
     return await _home_for_user(db, user, payload)
+
+
+async def _home_patch_shots(db, payload: dict) -> None:
+    """Свежие кадры поверх кэша главной — для hover-превью карточек.
+
+    Кэш главной живёт сутки, а кадры (titles.stills) появляются лениво,
+    когда страницу тайтла хоть раз открывали (сбор Кинопоиска) — в
+    замороженном кэше карточки остаются без кадров, и всплывающее
+    превью на главной показывает только постер. Здесь накладываем
+    актуальные кадры из БД (одним запросом) на карточки выдачи: hero,
+    ряды и словарь titles. Кэш после cache_get — свежая десериализация,
+    мутировать безопасно."""
+    cards = payload.get("titles") or {}
+    if not cards:
+        return
+    ids = [int(k) for k in cards if str(k).isdigit()]
+    if not ids:
+        return
+    rows = await db.execute(select(Title.id, Title.stills).where(Title.id.in_(ids)))
+    fresh = {tid: (stills or [])[:4] for tid, stills in rows}
+    if not fresh:
+        return
+
+    def _patch(card: dict) -> None:
+        if not isinstance(card, dict) or not str(card.get("id", "")).isdigit():
+            return
+        shots = fresh.get(int(card["id"]))
+        if shots:
+            card["shots"] = shots
+
+    for card in cards.values():
+        _patch(card)
+    for card in payload.get("hero") or []:
+        _patch(card)
+    for row in (payload.get("rows") or {}).values():
+        for card in row:
+            _patch(card)
 
 
 async def _home_for_user(db, user, payload: dict) -> dict:
@@ -370,14 +408,21 @@ async def space_title(db, user, key: str = "") -> dict:
     if not resolved:
         raise ApiError("not_found", "Тайтл не найден", 404)
 
-    async def _load_title() -> Title:
-        return await db.scalar(
+    async def _load_title(fresh: bool = False) -> Title:
+        stmt = (
             select(Title)
             .options(selectinload(Title.genres), selectinload(Title.countries),
                      selectinload(Title.seasons).selectinload(Season.episodes),
                      selectinload(Title.roles).selectinload(Role.person))
             .where(Title.id == resolved.id)
         )
+        if fresh:
+            # populate_existing: перезагрузить ту же строку в уже
+            # загруженный объект (фоновая досборка записала stills/extra
+            # мимо нашей сессии) — expire_all здесь нельзя: он «протухит»
+            # и resolved, и обращение к resolved.id уронит async-сессию
+            stmt = stmt.execution_options(populate_existing=True)
+        return await db.scalar(stmt)
 
     t = await _load_title()
 
@@ -385,10 +430,28 @@ async def space_title(db, user, key: str = "") -> dict:
     # (как kp-details старой версии: первый заход собрал, дальше — из БД).
     # Данные пишутся в БД мимо загруженных коллекций объекта, поэтому роли
     # ниже читаем прямым запросом, а не через t.roles.
+    #
+    # Бюджет kp_extras_page_budget: холодный сбор (таймауты зеркал КП)
+    # не должен держать открытие страницы. Ждём сбор бюджет секунд; не
+    # успели — отдаём что есть, досборка продолжается фоном со своей
+    # сессией, следующее открытие уже с полными данными. 0 — прежнее
+    # поведение (ждать до конца).
     try:
-        from app.services.kinopoisk_extras import ensure_title_extras
+        from app.services.kinopoisk_extras import (
+            ensure_title_extras, ensure_title_extras_bg, title_extras_pending,
+        )
 
-        await ensure_title_extras(db, t)
+        if await title_extras_pending(db, t):
+            budget = get_settings().kp_extras_page_budget
+            if budget <= 0:
+                await ensure_title_extras(db, t)
+            else:
+                task = ensure_title_extras_bg(t.id)
+                done, _ = await asyncio.wait({task}, timeout=budget)
+                if done:
+                    # успели в бюджет — данные уже в БД: перечитываем тайтл
+                    # (stills/extra/роли обновились мимо нашего объекта)
+                    t = await _load_title(fresh=True)
     except Exception as ex:  # noqa: BLE001 — страница тайтла не должна падать
         log.info("[title] обогащение Кинопоиска не удалось: %s", ex)
 
@@ -556,11 +619,29 @@ async def space_person(db, person_id: int, mode: str = "people") -> dict:
         raise ApiError("not_found", "Персона не найдена", 404)
 
     # карточка актёра из Кинопоиска: факты, рост, дата и место рождения
-    # (v1 /staff/{id}) — лениво, один раз, дальше из БД
+    # (v1 /staff/{id}) — лениво, один раз, дальше из БД. Как и у тайтлов —
+    # с бюджетом: долгий холодный сбор не держит страницу, досборка фоном
     try:
-        from app.services.kinopoisk_extras import ensure_person_details
+        from app.services.kinopoisk_extras import (
+            ensure_person_details, ensure_person_details_bg, person_details_pending,
+        )
 
-        await ensure_person_details(db, p)
+        if person_details_pending(p):
+            budget = get_settings().kp_extras_page_budget
+            if budget <= 0:
+                await ensure_person_details(db, p)
+            else:
+                task = ensure_person_details_bg(p.id)
+                done, _ = await asyncio.wait({task}, timeout=budget)
+                if done:
+                    # успели — факты уже в БД; populate_existing перечитывает
+                    # строку в наш объект (expire_all нельзя: он протухит
+                    # соседние объекты и уронит async-сессию)
+                    p = await db.scalar(
+                        select(Person)
+                        .where(Person.id == person_id)
+                        .execution_options(populate_existing=True)
+                    )
     except Exception as ex:  # noqa: BLE001 — страница персоны не должна падать
         log.info("[person] карточка Кинопоиска не получена: %s", ex)
 

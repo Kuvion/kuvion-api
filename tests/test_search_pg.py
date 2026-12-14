@@ -18,7 +18,10 @@ if not PG_URL:
                 allow_module_level=True)
 
 os.environ["DATABASE_URL"] = PG_URL
-os.environ.setdefault("MODULES", "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus")
+os.environ.setdefault(
+    "MODULES",
+    "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus,admin",
+)
 os.environ.setdefault("SECRET_KEY", "test-secret")
 
 import httpx  # noqa: E402

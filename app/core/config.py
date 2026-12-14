@@ -47,6 +47,7 @@ KEYS_MAP = {
     "tmdb_api_key": "tmdb_token",
     "github": "github_token",
     "github_token": "github_token",
+    "admin_key": "admin_key",
     "google_client_id": "google_client_id",
     "google_client_secret": "google_client_secret",
 }
@@ -138,6 +139,10 @@ class Settings(BaseSettings):
     secret_key: str = "dev-insecure-key-change-me"
     access_token_ttl_min: int = 120
     refresh_token_ttl_days: int = 30
+    # Ключ админ-панели (/admin): запросы к /api/v1/admin/* принимаются
+    # с заголовком X-Admin-Key. Пусто — панель пускает только владельцев
+    # сайта-аккаунта с ролью admin (Bearer-токен после входа).
+    admin_key: str = ""
 
     # --- Сервер ---
     host: str = "0.0.0.0"
@@ -217,6 +222,11 @@ class Settings(BaseSettings):
     # бесплатны, пустые ответы помнятся kp_extras_retry_days.
     kp_extras_enabled: bool = True
     kp_extras_timeout: float = 8.0       # сек на каждый запрос сбора
+    # Бюджет ожидания сбора на странице тайтла/актёра: холодный Кинопоиск
+    # (таймауты зеркал) не должен держать открытие страницы. Не успели за
+    # бюджет — страница отдаётся с тем, что есть, досборка идёт фоном
+    # (следующее открытие уже с полными данными). 0 — ждать как раньше.
+    kp_extras_page_budget: float = 2.5
     kp_extras_retry_days: int = 14       # через сколько переспрашивать «пусто»
     kp_extras_stills_max: int = 12       # кадров в ленте «Кадры»
     kp_extras_cast_max: int = 50         # актёров в persons/roles
@@ -250,7 +260,9 @@ class Settings(BaseSettings):
     anilibria_cache_stale_min: int = 360
 
     # --- Модули (ядро + расширения) ---
-    modules: str = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
+    # admin — панель управления (/admin) для внутренних данных
+    modules: str = ("auth,users,catalog,players,spaces,mylist,comments,"
+                    "collections,manga,plus,admin")
 
     def __init__(self, **values):
         # файлы ключей перекрывают переменные окружения/.env — один файл

@@ -9,6 +9,8 @@
   "tmdb": "",
   "_github": "GitHub fine-grained PAT с правом записи в Kuvion/kuvion.github.io — лаунчер публикует адрес API в api-url.json",
   "github": "",
+  "_admin_key": "Ключ админ-панели (/admin): строка-пароль. Пусто — панель пускает только аккаунты сайта с ролью admin",
+  "admin_key": "",
   "_google": "Google OAuth (необязательно): Client ID и Client Secret из Google Cloud Console",
   "google_client_id": "",
   "google_client_secret": ""

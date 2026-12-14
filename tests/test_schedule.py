@@ -6,7 +6,9 @@ import asyncio
 import os
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test-sched.db"
-os.environ["MODULES"] = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
+os.environ["MODULES"] = (
+    "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus,admin"
+)
 os.environ["SECRET_KEY"] = "test-secret"
 
 import httpx  # noqa: E402

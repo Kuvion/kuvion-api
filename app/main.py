@@ -6,11 +6,12 @@
 import asyncio
 import inspect
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.api.v1 import api, include_modules
 from app.core.config import get_settings
@@ -120,6 +121,13 @@ def create_app() -> FastAPI:
     @app.get("/")
     async def root(_req: Request) -> JSONResponse:
         return JSONResponse({"name": "Kuvion API", "docs": "/api/docs", "health": "/api/v1/health"})
+
+    # Админ-панель — одностраничный файл (app/admin/index.html), данные
+    # ходят в /api/v1/admin/* (модуль app.modules.admin). Панель пускает по
+    # ключу ADMIN_KEY (X-Admin-Key) или аккаунтом сайта с ролью admin.
+    @app.get("/admin", include_in_schema=False)
+    async def admin_panel() -> FileResponse:
+        return FileResponse(Path(__file__).resolve().parent / "admin" / "index.html")
 
     return app
 

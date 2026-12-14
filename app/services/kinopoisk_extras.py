@@ -35,7 +35,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
 from app.models.catalog import ExternalId, Person, Role, Title
-from app.services.normalize import normalize_title
+from app.services.normalize import build_search_blob, normalize_title
 
 log = logging.getLogger("kuvion")
 
@@ -122,8 +122,10 @@ async def _fetch_stills(provider, kp: str) -> list[str]:
         try:
             data = await asyncio.wait_for(
                 provider.images(kp, img_type), timeout=cfg.kp_extras_timeout)
-        except Exception:  # noqa: BLE001 — тип не получен: пробуем следующий
-            continue
+        except Exception:  # noqa: BLE001 — ошибка API/ключа: остальные типы
+            # дадут ту же ошибку, квоту и время не жжём — выходим сразу
+            # (пустой УСПЕШНЫЙ ответ — не ошибка, следующий тип пробуем)
+            break
         for it in (data.get("items") or []) if isinstance(data, dict) else []:
             if isinstance(it, dict):
                 url = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
@@ -216,6 +218,9 @@ async def _persist_staff(db: AsyncSession, title: Title, staff: list[dict]) -> N
                     name_orig=name_orig,
                     kind="people",
                     photo_url=(item.get("posterUrl") or "").strip() or None,
+                    # поисковый блоб — как у тайтлов (русский поиск без
+                    # локали БД; им пользуется и админ-панель)
+                    search_blob=build_search_blob(name_ru, name_orig),
                     extra={
                         "kp_staff_id": str(item.get("staffId") or "").strip() or None,
                         "profession": (item.get("professionText") or "").strip() or None,
@@ -591,3 +596,81 @@ def _fmt_date(value) -> str | None:
         y, m, d = parts
         return f"{d}.{m}.{y}"
     return s[:10]
+
+
+# ---------- страничный бюджет + фоновая досборка ----------
+# Холодный сбор Кинопоиска бывает долгим (таймауты зеркал — до трёх
+# запросов на кадры). Страница тайтла не должна ждать его целиком:
+# space_title/space_person ждут сбор kp_extras_page_budget секунд, не
+# успели — отдают что есть, досборка продолжается фоном (своя сессия БД),
+# следующий заход уже с полными данными.
+
+async def title_extras_pending(db: AsyncSession, title: Title) -> bool:
+    """Есть ли что собирать по тайтлу (дёшево, только маркеры/БД)."""
+    cfg = get_settings()
+    if not cfg.kp_extras_enabled or title.id in _inflight:
+        return False
+    if not title_kp_id(title):
+        return False
+    extra = title.extra or {}
+    state = extra.get("kp_extras") or {}
+    if not (title.stills or []) and not _marker_ok(state, "stills"):
+        return True
+    if not title.franchise_id and "kp_chronology" not in extra \
+            and not _marker_ok(state, "sequels"):
+        return True
+    if "kp_similars" not in extra and not _marker_ok(state, "similars"):
+        return True
+    return not await _has_roles(db, title.id) and not _marker_ok(state, "staff")
+
+
+async def person_details_pending(person: Person) -> bool:
+    """Нужно ли добирать карточку персоны (без запросов к API)."""
+    cfg = get_settings()
+    staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
+    return bool(cfg.kp_extras_enabled and staff_id
+                and not person.description and person.id not in _inflight)
+
+
+def _bg_done(fut: asyncio.Future, what: str) -> None:  # noqa: ANN001 — Task
+    """Лог необработанных ошибок фоновой досборки (не роняет воркер)."""
+    try:
+        exc = fut.exception()
+    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+        return
+    if exc is not None:
+        log.info("[kp-extras] фоновая досборка %s не удалась: %s", what, exc)
+
+
+async def _ensure_title_extras_bg(title_id: int) -> None:
+    from app.core.db import get_sessionmaker
+
+    async with get_sessionmaker()() as db:
+        t = await db.get(Title, title_id)
+        if t is None:
+            return
+        await ensure_title_extras(db, t)
+
+
+def ensure_title_extras_bg(title_id: int) -> asyncio.Task:
+    """Запустить досборку карточки тайтла в фоне (свои сессия/жизнь)."""
+    task = asyncio.create_task(_ensure_title_extras_bg(title_id))
+    task.add_done_callback(lambda f: _bg_done(f, f"title#{title_id}"))
+    return task
+
+
+async def _ensure_person_details_bg(person_id: int) -> None:
+    from app.core.db import get_sessionmaker
+
+    async with get_sessionmaker()() as db:
+        p = await db.get(Person, person_id)
+        if p is None:
+            return
+        await ensure_person_details(db, p)
+
+
+def ensure_person_details_bg(person_id: int) -> asyncio.Task:
+    """Запустить досборку карточки персоны в фоне."""
+    task = asyncio.create_task(_ensure_person_details_bg(person_id))
+    task.add_done_callback(lambda f: _bg_done(f, f"person#{person_id}"))
+    return task

@@ -10,5 +10,6 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///./test-smoke.db")
 os.environ.setdefault("SECRET_KEY", "test-secret")
 os.environ.setdefault(
-    "MODULES", "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
+    "MODULES",
+    "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus,admin",
 )

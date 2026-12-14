@@ -7,11 +7,13 @@ import os
 import tempfile
 
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///./test-smoke.db"
-os.environ["MODULES"] = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus"
+os.environ["MODULES"] = "auth,users,catalog,players,spaces,mylist,comments,collections,manga,plus,admin"
 os.environ["SECRET_KEY"] = "test-secret"
+os.environ["ADMIN_KEY"] = "smoke-admin-key"
 
 import httpx  # noqa: E402
 
+from app.core.config import get_settings  # noqa: E402
 from app.core.db import Base, dispose, get_engine, get_sessionmaker  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.catalog import ExternalId, Franchise, Genre, Title, TitleGenre, Season, Episode  # noqa: E402
@@ -90,6 +92,11 @@ async def seed_demo() -> None:
 
 
 async def run() -> None:
+    # при запуске под pytest env мог переписать другой тест-файл —
+    # фиксируем ключ панели и сбрасываем кэш настроек
+    os.environ["ADMIN_KEY"] = "smoke-admin-key"
+    get_settings.cache_clear()
+
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # lifespan
@@ -116,6 +123,15 @@ async def run() -> None:
             auth = {"Authorization": f"Bearer {tokens['accessToken']}"}
             me = (await client.get("/api/v1/users/me", headers=auth)).json()
             assert me["handle"] == "danil", me
+
+            # админ-панель: страница и API (ключ + 401 без ключа)
+            r = await client.get("/admin")
+            assert r.status_code == 200 and "Kuvion Admin" in r.text, r.text
+            r = await client.get("/api/v1/admin/stats")
+            assert r.status_code == 401, r.text
+            r = await client.get("/api/v1/admin/stats",
+                                 headers={"X-Admin-Key": "smoke-admin-key"})
+            assert r.status_code == 200 and r.json()["counts"]["titles"] >= 3, r.text
 
             # каталог
             r = await client.get("/api/v1/titles", params={"kind": "anime"})

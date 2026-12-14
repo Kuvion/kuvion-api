@@ -1,0 +1,899 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kuvion Admin</title>
+<style>
+:root{
+  --bg:#0a0a10;
+  --panel:#111119;
+  --panel-2:#16161f;
+  --surface:rgba(255,255,255,.04);
+  --surface-2:rgba(255,255,255,.07);
+  --border:rgba(255,255,255,.08);
+  --border-2:rgba(255,255,255,.16);
+  --text:#fff;
+  --text-2:rgba(255,255,255,.62);
+  --text-3:rgba(255,255,255,.38);
+  --accent-1:#7C4DFF;
+  --accent-2:#D946EF;
+  --glow:rgba(168,85,247,.35);
+  --ok:#4ADE80;
+  --warn:#FACC15;
+  --bad:#F87171;
+  --info:#60A5FA;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:14px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif;min-height:100vh}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  background:radial-gradient(900px 480px at 12% -8%,rgba(124,77,255,.16),transparent 60%),
+             radial-gradient(800px 420px at 92% -12%,rgba(217,70,239,.12),transparent 60%)}
+#login,#app{position:relative;z-index:1}
+a{color:var(--info);text-decoration:none}
+a:hover{text-decoration:underline}
+.hidden{display:none!important}
+
+/* ---------- экран входа ---------- */
+#login{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.login-card{width:100%;max-width:460px;background:var(--panel);border:1px solid var(--border);
+  border-radius:18px;padding:34px 32px;box-shadow:0 30px 80px rgba(0,0,0,.5)}
+.logo{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+.logo-mark{width:42px;height:42px;border-radius:12px;flex:none;
+  background:linear-gradient(135deg,var(--accent-1),var(--accent-2));
+  display:flex;align-items:center;justify-content:center;font-weight:800;font-size:20px}
+.logo h1{font-size:21px;font-weight:700;letter-spacing:.2px}
+.logo span{display:block;font-size:12px;color:var(--text-3);font-weight:500;letter-spacing:.6px}
+.login-sub{color:var(--text-2);font-size:13px;margin:10px 0 22px}
+label{display:block;font-size:12px;font-weight:600;color:var(--text-2);margin:14px 0 6px;letter-spacing:.3px}
+input[type=text],input[type=password],input[type=date],input[type=number],select,textarea{
+  width:100%;background:var(--surface);border:1px solid var(--border-2);border-radius:10px;
+  color:var(--text);padding:10px 12px;font:inherit;outline:none;transition:border .15s}
+input:focus,select:focus,textarea:focus{border-color:var(--accent-1)}
+textarea{resize:vertical;min-height:74px}
+.hint{font-size:12px;color:var(--text-3);margin-top:6px;line-height:1.55}
+.hint b{color:var(--text-2)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;cursor:pointer;
+  border:1px solid var(--border-2);background:var(--surface-2);color:var(--text);
+  border-radius:10px;padding:10px 16px;font:600 13.5px/1 inherit;transition:.15s}
+.btn:hover{border-color:var(--border-2);filter:brightness(1.15)}
+.btn-primary{background:linear-gradient(135deg,var(--accent-1),var(--accent-2));border-color:transparent;
+  box-shadow:0 8px 28px var(--glow)}
+.btn-primary:hover{filter:brightness(1.1)}
+.btn-bad{border-color:rgba(248,113,113,.35);color:var(--bad)}
+.btn-bad:hover{background:rgba(248,113,113,.1)}
+.btn-sm{padding:6px 11px;font-size:12.5px;border-radius:8px}
+.btn:disabled{opacity:.5;cursor:default;pointer-events:none}
+.w100{width:100%}
+.login-err{color:var(--bad);font-size:13px;margin-top:12px;min-height:18px}
+
+/* ---------- каркас ---------- */
+#app{display:grid;grid-template-columns:216px 1fr;min-height:100vh}
+aside{background:var(--panel);border-right:1px solid var(--border);padding:20px 14px;
+  display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+aside .logo{padding:2px 8px 18px}
+.nav-item{display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:10px;
+  color:var(--text-2);font-weight:600;font-size:13.5px;cursor:pointer;border:1px solid transparent;transition:.14s}
+.nav-item:hover{color:var(--text);background:var(--surface)}
+.nav-item.on{color:#fff;background:linear-gradient(135deg,rgba(124,77,255,.25),rgba(217,70,239,.18));
+  border-color:rgba(168,85,247,.3)}
+.nav-item svg{flex:none;opacity:.85}
+aside .spacer{flex:1}
+.side-note{font-size:11.5px;color:var(--text-3);padding:10px 10px 0;border-top:1px solid var(--border);line-height:1.6}
+main{padding:26px 30px;max-width:1240px;width:100%}
+.topbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:22px}
+.topbar h2{font-size:22px;font-weight:750;letter-spacing:.2px;margin-right:auto}
+.chip{display:inline-flex;align-items:center;gap:7px;font-size:12px;color:var(--text-2);
+  background:var(--surface);border:1px solid var(--border);border-radius:99px;padding:6px 13px;max-width:340px}
+.chip .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);flex:none}
+.chip code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:var(--text-3)}
+
+/* ---------- карточки и сетки ---------- */
+.grid{display:grid;gap:14px}
+.stat-grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}
+.stat{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px}
+.stat .v{font-size:26px;font-weight:800;letter-spacing:.3px}
+.stat .k{font-size:12px;color:var(--text-3);font-weight:600;margin-top:3px;letter-spacing:.4px;text-transform:uppercase}
+.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:20px}
+.panel h3{font-size:14.5px;font-weight:700;margin-bottom:14px}
+.panel + .panel{margin-top:14px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+@media(max-width:900px){.row2,.row3{grid-template-columns:1fr}#app{grid-template-columns:1fr}aside{position:static;height:auto;flex-direction:row;flex-wrap:wrap}.side-note{display:none}}
+
+/* ---------- таблицы ---------- */
+table{width:100%;border-collapse:collapse}
+th{font-size:11px;text-transform:uppercase;letter-spacing:.7px;color:var(--text-3);
+  text-align:left;padding:9px 10px;border-bottom:1px solid var(--border)}
+td{padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:middle;font-size:13px}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:var(--surface)}
+.tscroll{overflow-x:auto}
+.pager{display:flex;align-items:center;gap:10px;justify-content:flex-end;margin-top:14px;font-size:12.5px;color:var(--text-2)}
+.pill{display:inline-block;font-size:11px;font-weight:700;border-radius:99px;padding:3px 9px;letter-spacing:.3px}
+.pill-film{background:rgba(96,165,250,.14);color:#93C5FD}
+.pill-serial{background:rgba(74,222,128,.13);color:#86EFAC}
+.pill-anime{background:rgba(217,70,239,.15);color:#F0ABFC}
+.pill-cartoon{background:rgba(250,204,21,.13);color:#FDE047}
+.muted{color:var(--text-3)}
+.small{font-size:12px}
+.tname{font-weight:650;cursor:pointer}
+.tname:hover{color:#E9D5FF}
+.tposter{width:34px;height:48px;border-radius:6px;object-fit:cover;background:var(--surface-2);display:block}
+
+/* ---------- тулбар поиска ---------- */
+.toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;align-items:center}
+.toolbar input[type=text]{max-width:340px}
+.toolbar select{width:auto}
+.toolbar .grow{flex:1}
+
+/* ---------- модалка ---------- */
+.overlay{position:fixed;inset:0;background:rgba(5,5,9,.72);backdrop-filter:blur(6px);
+  display:flex;align-items:flex-start;justify-content:center;padding:30px 16px;z-index:50;overflow:auto}
+.modal{background:var(--panel-2);border:1px solid var(--border-2);border-radius:18px;
+  width:100%;max-width:860px;padding:26px 28px;box-shadow:0 40px 120px rgba(0,0,0,.6)}
+.modal h3{font-size:17px;font-weight:750;margin-bottom:4px}
+.modal .sub{color:var(--text-3);font-size:12.5px;margin-bottom:18px}
+.m-actions{display:flex;gap:10px;margin-top:22px;flex-wrap:wrap}
+.m-actions .right{margin-left:auto;display:flex;gap:10px}
+.fgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px 14px}
+.fgrid .full{grid-column:1/-1}
+@media(max-width:700px){.fgrid{grid-template-columns:1fr}}
+.poster-preview{width:88px;height:126px;border-radius:10px;object-fit:cover;background:var(--surface-2);
+  border:1px solid var(--border)}
+.editor-head{display:flex;gap:18px;align-items:flex-start;margin-bottom:18px}
+.ext-info{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 0}
+.badge{font-size:11px;color:var(--text-3);background:var(--surface);border:1px solid var(--border);
+  border-radius:99px;padding:3px 10px}
+.badge b{color:var(--text-2);font-weight:650}
+
+/* ---------- тосты ---------- */
+#toasts{position:fixed;right:18px;bottom:18px;display:flex;flex-direction:column;gap:10px;z-index:100}
+.toast{background:var(--panel-2);border:1px solid var(--border-2);border-left:3px solid var(--ok);
+  border-radius:10px;padding:12px 16px;font-size:13px;box-shadow:0 16px 48px rgba(0,0,0,.5);
+  animation:tin .25s ease;max-width:360px}
+.toast.bad{border-left-color:var(--bad)}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}to{opacity:1}}
+.skel{color:var(--text-3);padding:30px;text-align:center}
+.empty{color:var(--text-3);padding:26px;text-align:center;font-size:13px}
+.inline-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+input[type=checkbox]{accent-color:var(--accent-1);width:16px;height:16px;cursor:pointer}
+</style>
+</head>
+<body>
+
+<!-- ============ экран входа ============ -->
+<div id="login">
+  <div class="login-card">
+    <div class="logo">
+      <div class="logo-mark">K</div>
+      <div>
+        <h1>Kuvion Admin</h1>
+        <span>панель управления API</span>
+      </div>
+    </div>
+    <p class="login-sub">Управление каталогом, персонами, пользователями, кэшем и внутренними данными kuvion-api.</p>
+
+    <label for="apiAddr">API-адрес</label>
+    <input type="text" id="apiAddr" placeholder="http://127.0.0.1:8000" autocomplete="off" spellcheck="false">
+    <div class="hint">
+      Пусто — панель открыта по адресу самого API (например <b>https://…trycloudflare.com/admin</b>).
+      Если файл открыт локально с ПК — укажите <b>http://127.0.0.1:8000</b> (локальный запуск)
+      или адрес туннеля из <b>api-url.json</b>: <b>https://…trycloudflare.com</b>.
+    </div>
+
+    <label for="admKey">Ключ панели (ADMIN_KEY)</label>
+    <input type="password" id="admKey" placeholder="из .env: ADMIN_KEY=…" autocomplete="off">
+
+    <div class="hint" style="margin-bottom:6px">
+      Ключ задаётся в <b>.env</b> (ADMIN_KEY=…) или в <b>keys.json</b> ("admin_key").
+      Также пускает аккаунт сайта с ролью admin — тогда поле можно оставить пустым.
+    </div>
+
+    <div class="login-err" id="loginErr"></div>
+    <button class="btn btn-primary w100" id="loginBtn" style="margin-top:6px">Войти</button>
+  </div>
+</div>
+
+<!-- ============ каркас ============ -->
+<div id="app" class="hidden">
+  <aside>
+    <div class="logo">
+      <div class="logo-mark">K</div>
+      <div><h1 style="font-size:16px">Admin</h1><span>Kuvion API</span></div>
+    </div>
+    <div class="nav-item on" data-view="dash">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+      Обзор
+    </div>
+    <div class="nav-item" data-view="titles">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="18" rx="3"/><path d="M8 21v-6h8v6M8 8h.01M12 8h.01M16 8h.01M8 12h.01M12 12h.01M16 12h.01"/></svg>
+      Тайтлы
+    </div>
+    <div class="nav-item" data-view="persons">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>
+      Персоны
+    </div>
+    <div class="nav-item" data-view="users">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.4 2.9-5.5 6.5-5.5s6.5 2.1 6.5 5.5"/><path d="M16.5 4.6a3.5 3.5 0 0 1 0 6.8M18 14.7c2.3.7 3.5 2.6 3.5 5.3"/></svg>
+      Пользователи
+    </div>
+    <div class="nav-item" data-view="comments">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a8 8 0 0 1-8 8H4l2.5-2.5A8 8 0 1 1 21 12Z"/></svg>
+      Комментарии
+    </div>
+    <div class="nav-item" data-view="colls">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 2 2.9 6.3 6.9.8-5.1 4.7 1.4 6.8L12 17.2 5.9 20.6l1.4-6.8L2.2 9.1l6.9-.8L12 2Z"/></svg>
+      Подборки
+    </div>
+    <div class="spacer"></div>
+    <div class="side-note">
+      Панель и API — один процесс: изменения применяются сразу.<br>
+      Документация API: <a href="api/docs" target="_blank" id="docsLink">/api/docs</a>
+    </div>
+  </aside>
+
+  <main>
+    <div class="topbar">
+      <h2 id="viewTitle">Обзор</h2>
+      <span class="chip" id="apiChip"><span class="dot"></span><code id="apiChipUrl"></code></span>
+      <a class="btn btn-sm" id="siteLink" href="https://kuvion.github.io" target="_blank" rel="noopener">Открыть сайт</a>
+      <button class="btn btn-sm" id="logoutBtn">Выйти</button>
+    </div>
+
+    <!-- Обзор -->
+    <section id="view-dash">
+      <div class="grid stat-grid" id="statCards"><div class="skel">Загрузка…</div></div>
+      <div class="panel" id="dashHome" style="margin-top:14px"></div>
+      <div class="panel" id="dashCache"></div>
+      <div class="panel" id="dashProviders"></div>
+    </section>
+
+    <!-- Тайтлы -->
+    <section id="view-titles" class="hidden">
+      <div class="toolbar">
+        <input type="text" id="tq" placeholder="Поиск: название, slug, kp-id…">
+        <select id="tkind">
+          <option value="">Все типы</option>
+          <option value="film">Фильмы</option>
+          <option value="serial">Сериалы</option>
+          <option value="anime">Аниме</option>
+          <option value="cartoon">Мультфильмы</option>
+        </select>
+        <button class="btn btn-sm" id="tnewBtn" style="margin-left:auto">+ Создать тайтл</button>
+      </div>
+      <div class="panel tscroll" id="titlesTable"><div class="skel">Загрузка…</div></div>
+      <div class="pager" id="tPager"></div>
+    </section>
+
+    <!-- Персоны -->
+    <section id="view-persons" class="hidden">
+      <div class="toolbar">
+        <input type="text" id="pq" placeholder="Поиск по имени…">
+      </div>
+      <div class="panel tscroll" id="personsTable"><div class="skel">Загрузка…</div></div>
+      <div class="pager" id="pPager"></div>
+    </section>
+
+    <!-- Пользователи -->
+    <section id="view-users" class="hidden">
+      <div class="toolbar">
+        <input type="text" id="uq" placeholder="Поиск: ник, e-mail, имя…">
+      </div>
+      <div class="panel tscroll" id="usersTable"><div class="skel">Загрузка…</div></div>
+      <div class="pager" id="uPager"></div>
+    </section>
+
+    <!-- Комментарии -->
+    <section id="view-comments" class="hidden">
+      <div class="panel" id="commentsList"><div class="skel">Загрузка…</div></div>
+      <div class="pager" id="cPager"></div>
+    </section>
+
+    <!-- Подборки -->
+    <section id="view-colls" class="hidden">
+      <div class="panel" id="collsList"><div class="skel">Загрузка…</div></div>
+      <div class="pager" id="colPager"></div>
+    </section>
+  </main>
+</div>
+
+<!-- ============ модалка (тайтл/персона/новый тайтл) ============ -->
+<div class="overlay hidden" id="tOverlay">
+  <div class="modal" id="tModal"></div>
+</div>
+
+<div id="toasts"></div>
+
+<script>
+"use strict";
+/* ================================================================
+   Kuvion Admin — одностраничная панель. Данные: /api/v1/admin/*.
+   Адрес API: localStorage «kuvion_admin_api» (пусто = этот же сервер);
+   ключ: localStorage «kuvion_admin_key» (заголовок X-Admin-Key).
+   ================================================================ */
+
+var S = {
+  api: "",
+  key: "",
+  view: "dash",
+  stats: null,
+  titles: {q: "", kind: "", page: 1, data: null},
+  persons: {q: "", page: 1, data: null},
+  users: {q: "", page: 1, data: null},
+  comments: {page: 1, data: null},
+  colls: {page: 1, data: null},
+};
+
+/* ---------- утилиты ---------- */
+function $(sel, root){return (root||document).querySelector(sel)}
+function $$(sel, root){return [].slice.call((root||document).querySelectorAll(sel))}
+function esc(s){
+  return String(s==null?"":s).replace(/[&<>"']/g, function(c){
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
+  });
+}
+function toast(msg, bad){
+  var el = document.createElement("div");
+  el.className = "toast" + (bad ? " bad" : "");
+  el.textContent = msg;
+  $("#toasts").appendChild(el);
+  setTimeout(function(){ el.style.opacity = "0"; el.style.transition = "opacity .3s"; }, 3400);
+  setTimeout(function(){ el.remove(); }, 3800);
+}
+function fmtAge(sec){
+  if (sec == null) return "—";
+  if (sec < 90) return Math.round(sec) + " с";
+  if (sec < 5400) return Math.round(sec / 60) + " мин";
+  if (sec < 172800) return Math.round(sec / 3600) + " ч";
+  return Math.round(sec / 86400) + " дн";
+}
+function fmtDate(iso){
+  if (!iso) return "—";
+  try { return new Date(iso).toLocaleString("ru-RU", {day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"}); }
+  catch (e) { return iso; }
+}
+
+/* ---------- API ---------- */
+function api(path, opts){
+  opts = opts || {};
+  var headers = {};
+  if (opts.body != null) headers["Content-Type"] = "application/json";
+  if (S.key) headers["X-Admin-Key"] = S.key;
+  return fetch(S.api + "/api/v1/admin" + path, {
+    method: opts.method || "GET",
+    headers: headers,
+    body: opts.body != null ? JSON.stringify(opts.body) : undefined,
+  }).then(function (r) {
+    return r.json().catch(function () { return null; }).then(function (j) {
+      if (!r.ok) {
+        var msg = (j && j.error && j.error.message) || (j && j.detail) || ("HTTP " + r.status);
+        var err = new Error(msg);
+        err.status = r.status;
+        throw err;
+      }
+      return j;
+    });
+  });
+}
+
+/* ---------- вход ---------- */
+function detectApi(){
+  /* панель открыта с самого API — подставляем его адрес по умолчанию */
+  if (location.protocol.indexOf("http") === 0) return location.origin;
+  return ""; /* file:// — нужен ручной ввод */
+}
+function tryLogin(){
+  S.api = ($("#apiAddr").value || "").trim().replace(/\/+$/, "");
+  S.key = ($("#admKey").value || "").trim();
+  $("#loginErr").textContent = "";
+  if (!S.api) { $("#loginErr").textContent = "Укажите API-адрес (панель открыта не с сервера)."; return; }
+  try { localStorage.setItem("kuvion_admin_api", S.api); } catch (e) {}
+  try { localStorage.setItem("kuvion_admin_key", S.key); } catch (e) {}
+  api("/stats").then(function (st) {
+    S.stats = st;
+    $("#login").classList.add("hidden");
+    $("#app").classList.remove("hidden");
+    $("#apiChipUrl").textContent = S.api;
+    $("#docsLink").href = S.api + "/api/docs";
+    if (st && st.siteUrl) $("#siteLink").href = st.siteUrl;
+    showView("dash");
+  }).catch(function (e) {
+    $("#loginErr").textContent = e.status === 401
+      ? "Ключ неверный (или ADMIN_KEY не задан на сервере)."
+      : ("Не удалось подключиться: " + e.message);
+  });
+}
+
+/* ---------- навигация ---------- */
+var VIEW_TITLES = {dash:"Обзор", titles:"Тайтлы", persons:"Персоны",
+  users:"Пользователи", comments:"Комментарии", colls:"Подборки"};
+function showView(v){
+  S.view = v;
+  $$(".nav-item").forEach(function (n) { n.classList.toggle("on", n.dataset.view === v); });
+  ["dash","titles","persons","users","comments","colls"].forEach(function (id) {
+    var el = $("#view-" + id);
+    if (el) el.classList.toggle("hidden", id !== v);
+  });
+  $("#viewTitle").textContent = VIEW_TITLES[v] || v;
+  if (v === "dash") { renderDash(); }
+  if (v === "titles") { loadTitles(); }
+  if (v === "persons") { loadPersons(); }
+  if (v === "users") { loadUsers(); }
+  if (v === "comments") { loadComments(); }
+  if (v === "colls") { loadColls(); }
+}
+$$(".nav-item").forEach(function (n) {
+  n.addEventListener("click", function () { showView(n.dataset.view); });
+});
+$("#logoutBtn").addEventListener("click", function () {
+  try { localStorage.removeItem("kuvion_admin_key"); } catch (e) {}
+  location.reload();
+});
+
+/* ---------- обзор ---------- */
+function renderDash(){
+  var st = S.stats;
+  if (!st) { $("#statCards").innerHTML = '<div class="skel">Загрузка…</div>'; return; }
+  var NAMES = {titles:"Тайтлы", persons:"Персоны", users:"Пользователи",
+    comments:"Комментарии", collections:"Подборки", notifications:"Уведомления"};
+  $("#statCards").innerHTML = Object.keys(NAMES).map(function (k) {
+    return '<div class="stat"><div class="v">' + (st.counts[k] != null ? st.counts[k] : "—") +
+      '</div><div class="k">' + NAMES[k] + "</div></div>";
+  }).join("");
+
+  var home = (st.cache || []).filter(function (c) { return /home/.test(c.key); })[0];
+  $("#dashHome").innerHTML =
+    "<h3>Кэш главной</h3>" +
+    '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">' +
+      '<span class="badge">ключ: <b>spaces_home_v2</b></span>' +
+      '<span class="badge">возраст: <b>' + fmtAge(home ? home.ageSec : null) + "</b></span>" +
+      '<span class="badge">обновлён: <b>' + (home ? fmtDate(home.updated) : "—") + "</b></span>" +
+      '<span class="badge">размер: <b>' + (home ? home.sizeKb + " КБ" : "—") + "</b></span>" +
+      '<span style="flex:1"></span>' +
+      '<button class="btn btn-sm" id="rebuildBtn">Пересобрать сейчас</button>' +
+      '<button class="btn btn-sm" id="invalidateBtn">Сбросить (ленивая сборка)</button>' +
+    "</div>" +
+    '<div class="hint">Сбросить — главную соберёт первый посетитель; пересобрать — сервер соберёт её сразу.</div>';
+
+  $("#dashCache").innerHTML = "<h3>Кэш-записи (cache_entries)</h3>" +
+    '<div class="tscroll"><table><thead><tr><th>Ключ</th><th>Возраст</th><th>Размер</th><th>Обновлён</th></tr></thead><tbody>' +
+    (st.cache || []).map(function (c) {
+      return "<tr><td><code>" + esc(c.key) + "</code></td><td>" + fmtAge(c.ageSec) +
+        "</td><td>" + c.sizeKb + " КБ</td><td>" + fmtDate(c.updated) + "</td></tr>";
+    }).join("") + "</tbody></table></div>";
+
+  var P = {kinopoisk:"Kinopoisk Unofficial", kinopoiskBuilder:"КП (builder-ключи)",
+    tmdb:"TMDB", kodik:"Kodik"};
+  $("#dashProviders").innerHTML = "<h3>Провайдеры и настройки</h3>" +
+    '<div class="ext-info">' +
+      Object.keys(P).map(function (k) {
+        var on = st.providers && st.providers[k];
+        return '<span class="badge" style="' + (on ? "border-color:rgba(74,222,128,.4)" : "opacity:.55") +
+          '">' + P[k] + ": <b style='color:" + (on ? "#86EFAC" : "var(--text-3)") + "'>" + (on ? "ключ есть" : "нет") + "</b></span>";
+      }).join("") +
+      '<span class="badge">бюджет страницы КП: <b>' + (st.kpExtras ? st.kpExtras.pageBudget + " с" : "—") + "</b></span>" +
+      '<span class="badge">модули: <b>' + esc((st.modules || []).join(", ")) + "</b></span>" +
+    "</div>";
+
+  $("#rebuildBtn").addEventListener("click", function () {
+    api("/home/rebuild", {method: "POST"}).then(function (r) {
+      toast("Главная пересобрана: hero " + (r.hero || 0) + ", рядов " + Object.keys(r.rows || {}).length);
+      return api("/stats");
+    }).then(function (st2) { S.stats = st2; renderDash(); })
+      .catch(function (e) { toast("Не вышло: " + e.message, true); });
+  });
+  $("#invalidateBtn").addEventListener("click", function () {
+    api("/home/invalidate", {method: "POST"}).then(function () {
+      toast("Кэш главной сброшен");
+      return api("/stats");
+    }).then(function (st2) { S.stats = st2; renderDash(); })
+      .catch(function (e) { toast("Не вышло: " + e.message, true); });
+  });
+}
+
+/* ---------- пагинация ---------- */
+function renderPager(sel, pages, page, go){
+  var box = $(sel);
+  if (!box) return;
+  if (!pages || pages <= 1) { box.innerHTML = ""; return; }
+  var html = '<button class="btn btn-sm" data-p="' + (page - 1) + '"' + (page <= 1 ? " disabled" : "") + ">‹ Назад</button>";
+  html += '<span>стр. ' + page + " из " + pages + "</span>";
+  html += '<button class="btn btn-sm" data-p="' + (page + 1) + '"' + (page >= pages ? " disabled" : "") + ">Вперёд ›</button>";
+  box.innerHTML = html;
+  $$("#" + box.id + " .btn").forEach(function (b) {
+    b.addEventListener("click", function () { go(Number(b.dataset.p)); });
+  });
+}
+
+/* ---------- тайтлы ---------- */
+var KIND_RU = {film:"Фильм", serial:"Сериал", anime:"Аниме", cartoon:"Мультфильм"};
+var tDeb = null;
+$("#tq").addEventListener("input", function () {
+  clearTimeout(tDeb);
+  tDeb = setTimeout(function () { S.titles.q = $("#tq").value.trim(); S.titles.page = 1; loadTitles(); }, 350);
+});
+$("#tkind").addEventListener("change", function () {
+  S.titles.kind = $("#tkind").value; S.titles.page = 1; loadTitles();
+});
+$("#tnewBtn").addEventListener("click", function () { openTitleNew(); });
+function loadTitles(){
+  var t = S.titles;
+  api("/titles?q=" + encodeURIComponent(t.q) + "&kind=" + t.kind + "&page=" + t.page)
+    .then(function (d) { t.data = d; renderTitles(); })
+    .catch(function (e) { $("#titlesTable").innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; });
+}
+function renderTitles(){
+  var d = S.titles.data;
+  if (!d || !d.items) { $("#titlesTable").innerHTML = '<div class="skel">Загрузка…</div>'; return; }
+  if (!d.items.length) { $("#titlesTable").innerHTML = '<div class="empty">Ничего не найдено</div>'; return; }
+  $("#titlesTable").innerHTML =
+    '<table><thead><tr><th></th><th>Название</th><th>Тип</th><th>Год</th><th>Рейтинг</th>' +
+    "<th>Голоса</th><th>КП</th><th>ID</th></tr></thead><tbody>" +
+    d.items.map(function (t) {
+      return "<tr>" +
+        '<td><img class="tposter" src="' + esc(t.poster || "") + '" onerror="this.style.visibility=\'hidden\'" alt=""></td>' +
+        '<td class="tname" data-id="' + t.id + '">' + esc(t.nameRu) +
+          (t.nameOrig ? '<div class="small muted">' + esc(t.nameOrig) + "</div>" : "") + "</td>" +
+        '<td><span class="pill pill-' + t.kind + '">' + (KIND_RU[t.kind] || t.kind) + "</span></td>" +
+        "<td>" + (t.year || "—") + "</td><td>" + (t.rating != null ? Number(t.rating).toFixed(1) : "—") + "</td>" +
+        "<td>" + (t.voteCount || 0) + "</td><td>" + (t.kp ? esc(t.kp) : "—") + "</td><td>" + t.id + "</td></tr>";
+    }).join("") + "</tbody></table>";
+  $$("#titlesTable .tname").forEach(function (el) {
+    el.addEventListener("click", function () { openTitle(el.dataset.id); });
+  });
+  renderPager("#tPager", d.pages, d.page, function (p) { S.titles.page = p; loadTitles(); });
+}
+
+/* ---------- редактор тайтла ---------- */
+function field(label, inner){ return "<label>" + label + "</label>" + inner; }
+function tinput(id, val, type){
+  return '<input type="' + (type || "text") + '" id="' + id + '" value="' + esc(val == null ? "" : val) + '">';
+}
+function tselect(id, val, opts){
+  return '<select id="' + id + '">' + opts.map(function (o) {
+    var v = typeof o === "string" ? o : o.v, n = typeof o === "string" ? o : o.n;
+    return '<option value="' + esc(v) + '"' + (String(v) === String(val) ? " selected" : "") + ">" + esc(n) + "</option>";
+  }).join("") + "</select>";
+}
+function closeModal(){ $("#tOverlay").classList.add("hidden"); }
+function wireOverlayClose(){
+  $("#tOverlay").addEventListener("click", function (e) {
+    if (e.target === this) closeModal();
+  });
+}
+function openTitle(id){
+  api("/titles/" + id).then(function (t) {
+    $("#tModal").innerHTML =
+      '<div class="editor-head">' +
+        '<img class="poster-preview" src="' + esc(t.posterUrl || t.poster || "") + '" onerror="this.style.visibility=\'hidden\'" alt="">' +
+        "<div>" +
+          "<h3>" + esc(t.nameRu) + "</h3>" +
+          '<div class="sub">' + esc(t.slug) + " · id " + t.id + (t.kp ? " · КП " + esc(t.kp) : "") + "</div>" +
+          '<div class="ext-info">' +
+            '<span class="badge">сезонов: <b>' + t.seasonsCount + "</b></span>" +
+            '<span class="badge">ролей: <b>' + t.rolesCount + "</b></span>" +
+            '<span class="badge">кадров: <b>' + (t.stills || []).length + "</b></span>" +
+            '<span class="badge">хронология: <b>' + (t.kpChronology || []).length + "</b></span>" +
+            '<span class="badge">похожие: <b>' + (t.kpSimilars || []).length + "</b></span>" +
+            '<a class="badge" href="' + esc(t.siteUrl) + '" target="_blank" rel="noopener">открыть на сайте ↗</a>' +
+          "</div>" +
+        "</div>" +
+      "</div>" +
+      '<div class="fgrid">' +
+        '<div>' + field("Название (рус.)", tinput("fNameRu", t.nameRu)) + "</div>" +
+        '<div>' + field("Оригинальное название", tinput("fNameOrig", t.nameOrig)) + "</div>" +
+        '<div>' + field("Тип", tselect("fKind", t.kind, [{v:"film",n:"Фильм"},{v:"serial",n:"Сериал"},{v:"anime",n:"Аниме"},{v:"cartoon",n:"Мультфильм"}])) + "</div>" +
+        '<div>' + field("Статус выхода", tselect("fRel", t.releaseStatus, [{v:"done",n:"Завершён"},{v:"ongoing",n:"Выходит"},{v:"announced",n:"Анонс"}])) + "</div>" +
+        '<div>' + field("Год", tinput("fYear", t.year, "number")) + "</div>" +
+        '<div>' + field("Год окончания", tinput("fEndYear", t.endYear, "number")) + "</div>" +
+        '<div>' + field("Рейтинг (0–10)", tinput("fRating", t.rating, "number")) + "</div>" +
+        '<div>' + field("Голоса", tinput("fVotes", t.voteCount, "number")) + "</div>" +
+        '<div>' + field("Популярность", tinput("fPop", t.popularity, "number")) + "</div>" +
+        '<div>' + field("Длительность, мин", tinput("fDur", t.durationMin, "number")) + "</div>" +
+        '<div>' + field("Возрастной рейтинг", tinput("fAge", t.ageRating)) + "</div>" +
+        '<div>' + field("Сезон (номер, для аниме)", tinput("fSeason", t.seasonNumber, "number")) + "</div>" +
+        '<div class="full">' + field("Жанры (через запятую)", tinput("fGenres", (t.genres || []).join(", "))) + "</div>" +
+        '<div class="full">' + field("Страны (через запятую)", tinput("fCountries", (t.countries || []).join(", "))) + "</div>" +
+        '<div class="full">' + field("Описание", '<textarea id="fDesc">' + esc(t.description || "") + "</textarea>") + "</div>" +
+        '<div class="full">' + field("Постер (URL)", tinput("fPoster", t.posterUrl)) + "</div>" +
+        '<div class="full">' + field("Трейлер (URL)", tinput("fTrailer", t.trailerUrl)) + "</div>" +
+        '<div class="full">' + field("Широкие кадры (по одной ссылке на строку)", '<textarea id="fWide">' + esc((t.wideUrls || []).join("\n")) + "</textarea>") + "</div>" +
+        '<div class="full">' + field("Кадры «Кадры» (по одной ссылке на строку)", '<textarea id="fStills">' + esc((t.stills || []).join("\n")) + "</textarea>") + "</div>" +
+      "</div>" +
+      '<div class="m-actions">' +
+        '<button class="btn btn-primary" id="tSave">Сохранить</button>' +
+        '<button class="btn" id="tEnrich">Дособрать с Кинопоиска</button>' +
+        '<div class="right">' +
+          '<button class="btn btn-bad" id="tDel">Удалить тайтл</button>' +
+          '<button class="btn" id="tClose">Закрыть</button>' +
+        "</div>" +
+      "</div>";
+    $("#tOverlay").classList.remove("hidden");
+
+    $("#tClose").addEventListener("click", closeModal);
+    $("#tSave").addEventListener("click", function () {
+      var lines = function (v) { return v.split("\n").map(function (s) { return s.trim(); }).filter(Boolean); };
+      var body = {
+        nameRu: $("#fNameRu").value.trim(), nameOrig: $("#fNameOrig").value.trim(),
+        kind: $("#fKind").value, releaseStatus: $("#fRel").value,
+        year: num($("#fYear").value), endYear: num($("#fEndYear").value),
+        rating: $("#fRating").value === "" ? null : Number($("#fRating").value),
+        voteCount: num($("#fVotes").value), popularity: num($("#fPop").value),
+        durationMin: num($("#fDur").value), ageRating: $("#fAge").value.trim(),
+        seasonNumber: num($("#fSeason").value),
+        description: $("#fDesc").value,
+        posterUrl: $("#fPoster").value.trim(), trailerUrl: $("#fTrailer").value.trim(),
+        wideUrls: lines($("#fWide").value), stills: lines($("#fStills").value),
+        genres: splitList($("#fGenres").value), countries: splitList($("#fCountries").value),
+      };
+      api("/titles/" + id, {method: "PATCH", body: body}).then(function () {
+        toast("Сохранено");
+        closeModal();
+        loadTitles();
+      }).catch(function (e) { toast("Не сохранено: " + e.message, true); });
+    });
+    $("#tEnrich").addEventListener("click", function () {
+      api("/titles/" + id + "/enrich", {method: "POST"}).then(function () {
+        toast("Досборка запущена в фоне — обновите карточку через несколько секунд");
+      }).catch(function (e) { toast("Не вышло: " + e.message, true); });
+    });
+    $("#tDel").addEventListener("click", function () {
+      if (!confirm("Удалить тайтл «" + t.nameRu + "»? Вместе с сезонами, ролями и прогрессом.")) return;
+      api("/titles/" + id, {method: "DELETE"}).then(function () {
+        toast("Тайтл удалён");
+        closeModal();
+        loadTitles();
+      }).catch(function (e) { toast("Не удалено: " + e.message, true); });
+    });
+  }).catch(function (e) { toast("Карточка не загрузилась: " + e.message, true); });
+}
+function num(v){ return v === "" || v == null ? null : Number(v); }
+function splitList(v){
+  return v.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+}
+
+function openTitleNew(){
+  $("#tModal").innerHTML =
+    "<h3>Новый тайтл</h3>" +
+    '<div class="sub">Минимальная карточка вручную — при наличии ID Кинопоиска плееры заработают сразу; остальное дособерётся с КП.</div>' +
+    '<div class="fgrid">' +
+      '<div>' + field("Название (рус.) *", tinput("nNameRu", "")) + "</div>" +
+      '<div>' + field("Тип", tselect("nKind", "film", [{v:"film",n:"Фильм"},{v:"serial",n:"Сериал"},{v:"anime",n:"Аниме"},{v:"cartoon",n:"Мультфильм"}])) + "</div>" +
+      '<div>' + field("Год", tinput("nYear", "", "number")) + "</div>" +
+      '<div>' + field("ID Кинопоиска", tinput("nKp", "")) + "</div>" +
+      '<div class="full">' + field("Постер (URL)", tinput("nPoster", "")) + "</div>" +
+      '<div class="full">' + field("Описание", '<textarea id="nDesc"></textarea>') + "</div>" +
+    "</div>" +
+    '<div class="m-actions"><button class="btn btn-primary" id="nCreate">Создать</button>' +
+    '<div class="right"><button class="btn" id="tClose2">Отмена</button></div></div>';
+  $("#tOverlay").classList.remove("hidden");
+  $("#tClose2").addEventListener("click", closeModal);
+  $("#nCreate").addEventListener("click", function () {
+    var body = {
+      nameRu: $("#nNameRu").value.trim(), kind: $("#nKind").value,
+      year: num($("#nYear").value), kpId: $("#nKp").value.trim() || null,
+      posterUrl: $("#nPoster").value.trim() || null, description: $("#nDesc").value || null,
+    };
+    if (!body.nameRu) { toast("Название обязательно", true); return; }
+    api("/titles", {method: "POST", body: body}).then(function (r) {
+      toast("Создан тайтл #" + r.id);
+      closeModal();
+      S.titles.page = 1; loadTitles();
+    }).catch(function (e) { toast("Не создано: " + e.message, true); });
+  });
+}
+
+/* ---------- персоны ---------- */
+var pDeb = null;
+$("#pq").addEventListener("input", function () {
+  clearTimeout(pDeb);
+  pDeb = setTimeout(function () { S.persons.q = $("#pq").value.trim(); S.persons.page = 1; loadPersons(); }, 350);
+});
+function loadPersons(){
+  var st = S.persons;
+  api("/persons?q=" + encodeURIComponent(st.q) + "&page=" + st.page)
+    .then(function (d) { st.data = d; renderPersons(); })
+    .catch(function (e) { $("#personsTable").innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; });
+}
+function renderPersons(){
+  var d = S.persons.data;
+  if (!d || !d.items) { $("#personsTable").innerHTML = '<div class="skel">Загрузка…</div>'; return; }
+  if (!d.items.length) { $("#personsTable").innerHTML = '<div class="empty">Ничего не найдено</div>'; return; }
+  $("#personsTable").innerHTML =
+    '<table><thead><tr><th></th><th>Имя</th><th>Тип</th><th>КП staff</th><th>Описание</th><th>ID</th><th></th></tr></thead><tbody>' +
+    d.items.map(function (p) {
+      return "<tr>" +
+        '<td><img class="tposter" style="width:32px;height:32px;border-radius:50%" src="' + esc(p.photo || "") + '" onerror="this.style.visibility=\'hidden\'" alt=""></td>' +
+        "<td>" + esc(p.nameRu) + (p.nameOrig ? '<div class="small muted">' + esc(p.nameOrig) + "</div>" : "") + "</td>" +
+        "<td>" + (p.kind === "seiyuu" ? "Сэйю" : "Актёр") + "</td>" +
+        "<td>" + esc(p.kpStaffId || "—") + "</td>" +
+        "<td>" + (p.hasDesc ? "есть" : '<span class="muted">нет</span>') + "</td>" +
+        "<td>" + p.id + "</td>" +
+        '<td class="inline-actions"><button class="btn btn-sm" data-edit="' + p.id + '">Править</button>' +
+        '<button class="btn btn-sm btn-bad" data-del="' + p.id + '">Удалить</button></td></tr>';
+    }).join("") + "</tbody></table>";
+  renderPager("#pPager", d.pages, d.page, function (pg) { S.persons.page = pg; loadPersons(); });
+  $$("#personsTable [data-edit]").forEach(function (b) {
+    b.addEventListener("click", function () { openPerson(Number(b.dataset.edit)); });
+  });
+  $$("#personsTable [data-del]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (!confirm("Удалить персону #" + b.dataset.del + " и её роли?")) return;
+      api("/persons/" + b.dataset.del, {method: "DELETE"}).then(function () {
+        toast("Персона удалена"); loadPersons();
+      }).catch(function (e) { toast("Не удалено: " + e.message, true); });
+    });
+  });
+}
+function openPerson(id){
+  var item = ((S.persons.data && S.persons.data.items) || []).filter(function (p) { return p.id === id; })[0] || {id: id};
+  $("#tModal").innerHTML =
+    "<h3>Персона #" + id + "</h3>" +
+    '<div class="sub">Правка полей карточки. Факты и дату рождения дособирает Кинопоиск при первом открытии страницы актёра.</div>' +
+    '<div class="fgrid">' +
+      '<div>' + field("Имя (рус.)", tinput("pNameRu", item.nameRu || "")) + "</div>" +
+      '<div>' + field("Оригинальное имя", tinput("pNameOrig", item.nameOrig || "")) + "</div>" +
+      '<div>' + field("Тип", tselect("pKind", item.kind || "people", [{v:"people",n:"Актёр"},{v:"seiyuu",n:"Сэйю"}])) + "</div>" +
+      '<div>' + field("Фото (URL)", tinput("pPhoto", item.photo || "")) + "</div>" +
+      '<div class="full">' + field("Описание / факты", '<textarea id="pDesc" style="min-height:110px"></textarea>') + "</div>" +
+    "</div>" +
+    '<div class="m-actions"><button class="btn btn-primary" id="pSave">Сохранить</button>' +
+    '<div class="right"><button class="btn" id="pClose">Закрыть</button></div></div>';
+  $("#tOverlay").classList.remove("hidden");
+  $("#pClose").addEventListener("click", closeModal);
+  $("#pSave").addEventListener("click", function () {
+    api("/persons/" + id, {method: "PATCH", body: {
+      nameRu: $("#pNameRu").value.trim(), nameOrig: $("#pNameOrig").value.trim(),
+      kind: $("#pKind").value, photoUrl: $("#pPhoto").value.trim(),
+      description: $("#pDesc").value,
+    }}).then(function () { toast("Сохранено"); closeModal(); loadPersons(); })
+      .catch(function (e) { toast("Не сохранено: " + e.message, true); });
+  });
+}
+
+/* ---------- пользователи ---------- */
+var uDeb = null;
+$("#uq").addEventListener("input", function () {
+  clearTimeout(uDeb);
+  uDeb = setTimeout(function () { S.users.q = $("#uq").value.trim(); S.users.page = 1; loadUsers(); }, 350);
+});
+function loadUsers(){
+  var st = S.users;
+  api("/users?q=" + encodeURIComponent(st.q) + "&page=" + st.page)
+    .then(function (d) { st.data = d; renderUsers(); })
+    .catch(function (e) { $("#usersTable").innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; });
+}
+function renderUsers(){
+  var d = S.users.data;
+  if (!d || !d.items) { $("#usersTable").innerHTML = '<div class="skel">Загрузка…</div>'; return; }
+  if (!d.items.length) { $("#usersTable").innerHTML = '<div class="empty">Ничего не найдено</div>'; return; }
+  $("#usersTable").innerHTML =
+    '<table><thead><tr><th>Ник</th><th>E-mail</th><th>Роль</th><th>Бан</th><th>Plus до</th><th>Создан</th><th>ID</th><th></th></tr></thead><tbody>' +
+    d.items.map(function (u) {
+      return "<tr>" +
+        "<td><b>" + esc(u.handle) + "</b>" + (u.displayName ? '<div class="small muted">' + esc(u.displayName) + "</div>" : "") + "</td>" +
+        "<td>" + esc(u.email || "—") + "</td>" +
+        '<td><select data-role="' + u.id + '">' +
+          '<option value="user"' + (u.role === "user" ? " selected" : "") + ">user</option>" +
+          '<option value="admin"' + (u.role === "admin" ? " selected" : "") + ">admin</option></select></td>" +
+        '<td><input type="checkbox" data-ban="' + u.id + '"' + (u.isBanned ? " checked" : "") + "></td>" +
+        '<td><input type="date" data-plus="' + u.id + '" value="' + esc((u.plusUntil || "").slice(0, 10)) + '"></td>' +
+        "<td>" + fmtDate(u.created) + "</td><td>" + u.id + "</td>" +
+        '<td><button class="btn btn-sm btn-bad" data-udel="' + u.id + '">Удалить</button></td></tr>';
+    }).join("") + "</tbody></table>" +
+    '<div class="hint">Изменения роли/бана/plus применяются сразу при смене поля.</div>';
+  renderPager("#uPager", d.pages, d.page, function (pg) { S.users.page = pg; loadUsers(); });
+  $$("#usersTable [data-role]").forEach(function (s) {
+    s.addEventListener("change", function () {
+      api("/users/" + s.dataset.role, {method: "PATCH", body: {role: s.value}})
+        .then(function () { toast("Роль обновлена"); })
+        .catch(function (e) { toast(e.message, true); loadUsers(); });
+    });
+  });
+  $$("#usersTable [data-ban]").forEach(function (c) {
+    c.addEventListener("change", function () {
+      api("/users/" + c.dataset.ban, {method: "PATCH", body: {isBanned: c.checked}})
+        .then(function () { toast(c.checked ? "Пользователь забанен" : "Разбанен"); })
+        .catch(function (e) { toast(e.message, true); loadUsers(); });
+    });
+  });
+  $$("#usersTable [data-plus]").forEach(function (i) {
+    i.addEventListener("change", function () {
+      api("/users/" + i.dataset.plus, {method: "PATCH", body: {plusUntil: i.value || ""}})
+        .then(function () { toast("Plus обновлён"); })
+        .catch(function (e) { toast(e.message, true); loadUsers(); });
+    });
+  });
+  $$("#usersTable [data-udel]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (!confirm("Удалить пользователя #" + b.dataset.udel + " со всеми данными (списки, комментарии, подборки)?")) return;
+      api("/users/" + b.dataset.udel, {method: "DELETE"}).then(function () {
+        toast("Пользователь удалён"); loadUsers();
+      }).catch(function (e) { toast("Не удалено: " + e.message, true); });
+    });
+  });
+}
+
+/* ---------- комментарии ---------- */
+function loadComments(){
+  api("/comments?page=" + S.comments.page)
+    .then(function (d) { S.comments.data = d; renderComments(); })
+    .catch(function (e) { $("#commentsList").innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; });
+}
+function renderComments(){
+  var d = S.comments.data;
+  if (!d || !d.items) { $("#commentsList").innerHTML = '<div class="skel">Загрузка…</div>'; return; }
+  if (!d.items.length) { $("#commentsList").innerHTML = '<div class="empty">Комментариев нет</div>'; return; }
+  $("#commentsList").innerHTML =
+    '<table><thead><tr><th>Автор</th><th>Куда</th><th>Текст</th><th>Дата</th><th></th></tr></thead><tbody>' +
+    d.items.map(function (c) {
+      return "<tr><td><b>@" + esc(c.user) + "</b></td>" +
+        '<td class="small muted">' + esc(c.kind) + " #" + esc(c.targetId) + "</td>" +
+        '<td style="max-width:420px">' + esc(c.body) + (c.spoiler ? ' <span class="badge">спойлер</span>' : "") + "</td>" +
+        '<td class="small muted">' + fmtDate(c.created) + "</td>" +
+        '<td><button class="btn btn-sm btn-bad" data-cdel="' + c.id + '">Скрыть</button></td></tr>';
+    }).join("") + "</tbody></table>";
+  renderPager("#cPager", Math.ceil(d.total / 40), d.page, function (p) { S.comments.page = p; loadComments(); });
+  $$("#commentsList [data-cdel]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      api("/comments/" + b.dataset.cdel, {method: "DELETE"}).then(function () {
+        toast("Комментарий скрыт"); loadComments();
+      }).catch(function (e) { toast("Не вышло: " + e.message, true); });
+    });
+  });
+}
+
+/* ---------- подборки ---------- */
+function loadColls(){
+  api("/collections?page=" + S.colls.page)
+    .then(function (d) { S.colls.data = d; renderColls(); })
+    .catch(function (e) { $("#collsList").innerHTML = '<div class="empty">' + esc(e.message) + "</div>"; });
+}
+function renderColls(){
+  var d = S.colls.data;
+  if (!d || !d.items) { $("#collsList").innerHTML = '<div class="skel">Загрузка…</div>'; return; }
+  if (!d.items.length) { $("#collsList").innerHTML = '<div class="empty">Подборок нет</div>'; return; }
+  $("#collsList").innerHTML =
+    '<table><thead><tr><th>Название</th><th>Автор</th><th>Тайтлов</th><th>Создана</th><th>ID</th><th></th></tr></thead><tbody>' +
+    d.items.map(function (c) {
+      return "<tr><td><b>" + esc(c.title) + "</b>" +
+        (c.description ? '<div class="small muted">' + esc(c.description) + "</div>" : "") + "</td>" +
+        "<td>@" + esc(c.user) + "</td><td>" + c.titles + "</td>" +
+        '<td class="small muted">' + fmtDate(c.created) + "</td><td>" + c.id + "</td>" +
+        '<td><button class="btn btn-sm btn-bad" data-coldel="' + c.id + '">Удалить</button></td></tr>';
+    }).join("") + "</tbody></table>";
+  renderPager("#colPager", Math.ceil(d.total / 40), d.page, function (p) { S.colls.page = p; loadColls(); });
+  $$("#collsList [data-coldel]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      if (!confirm("Удалить подборку #" + b.dataset.coldel + "?")) return;
+      api("/collections/" + b.dataset.coldel, {method: "DELETE"}).then(function () {
+        toast("Подборка удалена"); loadColls();
+      }).catch(function (e) { toast("Не вышло: " + e.message, true); });
+    });
+  });
+}
+
+/* ---------- клавиатура ---------- */
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape") closeModal();
+});
+
+/* ---------- старт ---------- */
+wireOverlayClose();
+$("#loginBtn").addEventListener("click", tryLogin);
+$("#admKey").addEventListener("keydown", function (e) { if (e.key === "Enter") tryLogin(); });
+$("#apiAddr").addEventListener("keydown", function (e) { if (e.key === "Enter") $("#admKey").focus(); });
+
+(function init(){
+  var saved = "";
+  try { saved = localStorage.getItem("kuvion_admin_api") || ""; } catch (e) {}
+  var savedKey = "";
+  try { savedKey = localStorage.getItem("kuvion_admin_key") || ""; } catch (e) {}
+  $("#apiAddr").value = saved || detectApi();
+  $("#admKey").value = savedKey;
+  if (savedKey && saved) tryLogin();   /* автологин по сохранённому ключу */
+})();
+</script>
+</body>
+</html>
