@@ -231,8 +231,12 @@ async def google_callback(code: str = "", state: str = "/", db: DbDep = None):
     from fastapi.responses import RedirectResponse
 
     # state — путь на сайте; принимаем только относительные (защита от
-    # open-redirect), всё прочее — главная
-    state = urllib.parse.unquote(state or "/")
+    # open-redirect), всё прочее — главная. Starlette уже раскодировал
+    # параметр один раз; если после этого он всё ещё закодирован (Google
+    # местами кодирует state дважды) — раскодируем ещё раз.
+    state = state or "/"
+    if not state.startswith("/") and "%" in state:
+        state = urllib.parse.unquote(state)
     if not state.startswith("/") or state.startswith("//") or "://" in state:
         state = "/"
     front = next((o for o in cfg.cors_list if o and o != "null"),
