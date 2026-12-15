@@ -1,8 +1,14 @@
-/* Kuvion — слой данных v3.1: ТОЛЬКО боевой API KuvionData.
+/* Kuvion — слой данных v3.2: ТОЛЬКО боевой API KuvionData.
    Демо-данных на сайте больше нет (решение владельца): все данные
    приходят с бэкенда kuvion-api — пространства /api/v1/spaces/*,
    каталог /api/v1/titles, поиск /api/v1/search, комментарии
    /api/v1/comments/*, уведомления /api/v1/users/me/notifications.
+
+   v3.2: api-url.json всегда читается свежим (уникальный query — мимо
+   кэша браузера и CDN GitHub Pages, который держал файл до ~10 минут:
+   после рестарта туннеля сайт ходил на мёртвый старый адрес и был
+   «пустым», пока кэш не протухнет) + самолечение: при недоступном
+   бэкенде GET-запрос один раз перечитывает api-url.json и повторяется.
 
    РЕЖИМЫ (v3):
    • LIVE — бэкенд доступен. Адрес API ищется по цепочке:
@@ -27,22 +33,50 @@ window.KuvionData=(function(){
 /* ---------- адрес API ---------- */
 var DEFAULT_API='http://127.0.0.1:8000';
 var basePromise=null;
+var baseSource='';   /* manual | file | default — откуда взят текущий адрес */
 
 function storedBase(){
   try{var v=localStorage.getItem('kuvion_api_url');return (v||'').trim()||null}
   catch(e){return null}
 }
-function findBase(){
-  if(basePromise)return basePromise;
-  var stored=storedBase();
-  basePromise=(stored?Promise.resolve(stored):fetch('/api-url.json',{cache:'no-store'})
+function fetchApiUrl(){
+  /* Уникальный query — мимо кэша браузера И CDN GitHub Pages (Fastly
+     держит api-url.json до ~10 минут): Quick Tunnel выдаёт новый адрес
+     при каждом рестарте бэкенда, а закэшированный старый адрес держал
+     сайт пустым, пока кэш не протухнет. */
+  return fetch('/api-url.json?ts='+Date.now(),{cache:'no-store'})
     .then(function(r){return r.ok?r.json():null})
     .catch(function(){return null})
     .then(function(j){
       return (j&&typeof j.apiUrl==='string'&&j.apiUrl.trim())||DEFAULT_API;
-    }))
-    .then(function(b){return String(b).replace(/\/+$/,'')});
-  return basePromise;
+    });
+}
+function normalizeBase(b){return String(b).replace(/\/+$/,'')}
+function findBase(){
+  if(basePromise)return basePromise;
+  var stored=storedBase();
+  if(stored){
+    baseSource='manual';
+    basePromise=Promise.resolve(stored);
+  }else{
+    baseSource='file';
+    basePromise=fetchApiUrl();
+  }
+  return basePromise.then(function(b){
+    b=normalizeBase(b);
+    if(baseSource==='file'&&b===DEFAULT_API)baseSource='default';
+    return b;
+  });
+}
+function refreshBase(){
+  /* Перечитать api-url.json: туннель сменил адрес, старый умер. */
+  baseSource='file';
+  basePromise=fetchApiUrl();
+  return basePromise.then(function(b){
+    b=normalizeBase(b);
+    if(baseSource==='file'&&b===DEFAULT_API)baseSource='default';
+    return b;
+  });
 }
 function setApiUrl(url){
   try{
@@ -66,15 +100,42 @@ function authToken(){
 /* ---------- вызов пространства бэкенда ---------- */
 var live=false;   /* стал ли хоть один запрос живым */
 
-function call(space,params){
+function httpError(status,msg){
+  var e=new Error(msg||('HTTP '+status));
+  e.status=status;
+  return e;
+}
+/* Вызов к API с самолечением адреса: если бэкенд недоступен (туннель
+   сменил адрес после рестарта, а страница ещё держит старый),
+   перечитываем api-url.json и пробуем второй раз. Только для GET
+   (повторный POST мог бы задвоить действие) и только когда адрес
+   пришёл из api-url.json — вручную заданный адрес не трогаем. */
+function withBaseRetry(doFetch,method){
+  var m=(method||'GET').toUpperCase();
+  var oldBase=null;
   return findBase().then(function(base){
-    var qs=params?new URLSearchParams(params).toString():'';
+    oldBase=base;
+    return doFetch(base).catch(function(err){
+      if(m!=='GET')throw err;
+      if(baseSource!=='file')throw err;
+      if(err&&err.status&&err.status<500)throw err;   /* 4xx — не лечим */
+      return refreshBase().then(function(nb){
+        if(nb===oldBase)throw err;   /* api-url.json ещё прежний (Pages пересобирается) */
+        return doFetch(nb);
+      });
+    });
+  });
+}
+
+function call(space,params){
+  var qs=params?new URLSearchParams(params).toString():'';
+  return withBaseRetry(function(base){
     var headers={};
     var tok=authToken();
     if(tok)headers.Authorization='Bearer '+tok;
     return fetch(base+'/api/v1/spaces/'+space+(qs?'?'+qs:''),{headers:headers})
       .then(function(r){
-        if(!r.ok)throw new Error('HTTP '+r.status);
+        if(!r.ok)throw httpError(r.status);
         return r.json();
       });
   });
@@ -88,7 +149,7 @@ function urlParam(name){
    вытаскиваем message, чтобы тосты были внятными */
 function callApi(path,opts){
   opts=opts||{};
-  return findBase().then(function(base){
+  return withBaseRetry(function(base){
     var headers={};
     if(opts.method&&opts.body)headers['Content-Type']='application/json';
     var tok=authToken();
@@ -99,13 +160,13 @@ function callApi(path,opts){
         return r.json().catch(function(){return null}).then(function(j){
           if(!r.ok){
             var msg=(j&&j.error&&j.error.message)||(j&&j.detail)||('HTTP '+r.status);
-            throw new Error(msg);
+            throw httpError(r.status,msg);
           }
           live=true;   /* любой живой ответ означает LIVE-режим */
           return j;
         });
       });
-  });
+  },opts.method);
 }
 function loadSpace(space,params){
   return call(space,params).then(function(data){
@@ -317,7 +378,7 @@ return {
      бэкенда прилетают как Error с понятным message. */
   request:callApi,
   get mode(){return live?'live':'demo'},
-  version:'3.1 · только бэкенд (демо-данных больше нет)',
+  version:'3.2 · только бэкенд (демо-данных больше нет)',
   _db:{}
 };
 })();
@@ -375,7 +436,7 @@ return {
 KuvionData._db=(function(){
 "use strict";
 var STATUS={watching:"Смотрю",planned:"Буду смотреть",watched:"Просмотрено",onhold:"Отложено",dropped:"Брошено"};
-var MANGA_STATUS={watching:"Читаю",planned:"Буду читать",watched:"Прочитано",onhold:"Отложено",dropped:"Бросил"};
+var MANGA_STATUS={watching:"Читаю",planned:"Буду читать",watched:"Прочитано",onhold:"Отложено",dropped:"Брошено"};
 var MANGA_STATUS_FULL={watching:"Читаю",planned:"Буду читать",watched:"Прочитано",onhold:"Отложено",dropped:"Бросил читать"};
 var DAY={1:"Пн",2:"Вт",3:"Ср",4:"Чт",5:"Пт",6:"Сб",7:"Вс"};
 return {
