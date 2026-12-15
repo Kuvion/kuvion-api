@@ -186,10 +186,11 @@ async def run():
                     "Дюна из каталога", "Новый тренд", "Найдено по IMDb"], rows["trend"]
                 assert "Нет на Кинопоиске" not in [c["title"] for c in rows["trend"]]
                 assert rows["series"][0]["title"] == "Популярный сериал"
-                # hero — первые карточки тренда; сперва тайтлы с широкими
-                # кадрами (слайд без wide рисуется чёрным): у A нет wide
-                # (он из каталога), у B и D есть
-                assert d["hero"][0]["title"] == "Новый тренд"
+                # hero — первые карточки тренда. Сперва тайтлы с живыми
+                # (не-TMDB) широкими кадрами: у новых записей TMDB-фона
+                # больше нет (картинки — только с Кинопоиска), у A из
+                # каталога wide тоже нет — порядок ряда сохраняется
+                assert d["hero"][0]["title"] == "Дюна из каталога"
                 assert {c["title"] for c in d["hero"]} == {
                     "Дюна из каталога", "Новый тренд", "Найдено по IMDb"}, d["hero"]
 
@@ -204,7 +205,10 @@ async def run():
                     )).scalar_one_or_none()
                     assert b is not None, "тайтл B не записан в каталог"
                     assert b.vote_count == 1234      # голоса TMDB — сортировка каталога
-                    assert b.poster_url == "https://img.tmdb/102.jpg"
+                    # картинки — только с Кинопоиска: постер по kp-id, без TMDB
+                    assert b.poster_url == (
+                        "https://kinopoiskapiunofficial.tech/images/posters/kp/1002.jpg")
+                    assert b.wide_urls == []
                     ext_b = {e.source: e.value for e in b.external}
                     assert ext_b.get("kinopoisk") == "1002"
                     assert ext_b.get("tmdb") == "102"

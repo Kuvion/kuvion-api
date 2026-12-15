@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app.models.catalog import ExternalId, Genre, Title, TitleGenre
 from app.services.identity import build_slug
+from app.services.images import kp_poster_url
 from app.services.normalize import normalize_title
 
 
@@ -120,21 +121,24 @@ async def upsert_title(db, item: dict, genres_cache: _GenreCache,
                 # голоса TMDB — сортировка «популярные» (без голосов карточка
                 # уехала бы в конец каталога, как kodik-минималки)
                 vote_count=int(item.get("vote_count") or 0),
-                poster_url=item.get("poster"),
-                wide_urls=[item["backdrop"]] if item.get("backdrop") else [],
+                # картинки — только с Кинопоиска (решение владельца):
+                # image.tmdb.org части посетителей не грузится, поэтому
+                # постер ставим по kp-id (стабильный адрес сервиса КП,
+                # без квоты API), а TMDB-фон не пишем вовсе — широкий кадр
+                # придёт с полной карточкой КП (coverUrl) при дозаправке
+                poster_url=kp_poster_url(kp_id),
+                wide_urls=[],
                 extra={"format": item.get("format"), "source": "tmdb"},
             )
             db.add(title)
             await db.flush()
             stats["created"] += 1
 
-    # существующие карточки не перезаписываем — только заполняем пробелы
+    # существующие карточки не перезаписываем — только заполняем пробелы;
+    # картинки — только с Кинопоиска: TMDB-постер/фонд сюда не пишем
     changed = False
-    if not title.poster_url and item.get("poster"):
-        title.poster_url = item["poster"]
-        changed = True
-    if not title.wide_urls and item.get("backdrop"):
-        title.wide_urls = [item["backdrop"]]
+    if not title.poster_url and kp_poster_url(kp_id):
+        title.poster_url = kp_poster_url(kp_id)
         changed = True
     if not title.description and item.get("description"):
         title.description = item["description"]

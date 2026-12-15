@@ -401,6 +401,21 @@ function loadAssets(srcs,done){
   },true);
 })();
 
+/* ---------- битые картинки: глобальный фолбэк ----------
+   Инлайновый onerror="imgDead(this)" выполняется в ГЛОБАЛЬНОЙ области —
+   локальные imgDead в замыканиях страниц (part-колбэках) ему не видны:
+   ReferenceError, и запасной постер из data-fb не подставлялся. Здесь —
+   один общий вариант для всех страниц: сначала запасной адрес (data-fb),
+   затем прячем картинку — остаётся тёмная плашка карточки/слайда. */
+function imgDead(el){
+  if(!el)return;
+  var fb=el.dataset&&el.dataset.fb;
+  if(fb){delete el.dataset.fb;el.src=fb;return;}
+  el.classList.add('img-dead');
+  el.style.visibility='hidden';   /* .img-dead есть не на всех страницах */
+}
+window.imgDead=imgDead;
+
 return {
   api:api,
   page:page,

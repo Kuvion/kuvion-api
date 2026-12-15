@@ -37,6 +37,7 @@ from app.models.social import STATUS_RU, Collection, ListStatus
 from app.modules.catalog import KIND_RU, _rating
 from app.services.cache import cache_get, cache_set
 from app.services.identity import resolve_title
+from app.services.images import drop_tmdb_urls, is_tmdb_url
 from app.services.schedule import anilibria_week_cached, schedule_task_from_item
 
 log = logging.getLogger("kuvion")
@@ -60,8 +61,14 @@ SPACES = (
 # ---------- карточки в форме демо-слоя ----------
 
 def space_card(t: Title, status: str | None = None) -> dict:
-    """Карточка тайтла: надмножество полей демо-карточки (лишнее фронт игнорирует)."""
-    wide = t.wide_urls or []
+    """Карточка тайтла: надмножество полей демо-карточки (лишнее фронт игнорирует).
+
+    Картинки — только с Кинопоиска (решение владельца): image.tmdb.org
+    недоступен части посетителей, TMDB-ссылки из каталога не отдаются —
+    постер с CDN TMDB заменяется пустым значением (карточка покажет
+    тёмную плашку), широкие кадры TMDB убираются из списка (см.
+    services/images и миграцию ensure_kinopoisk_images)."""
+    wide = drop_tmdb_urls(t.wide_urls)
     card = {
         "id": str(t.id),
         "title": t.name_ru,
@@ -71,7 +78,7 @@ def space_card(t: Title, status: str | None = None) -> dict:
         "kind": t.kind,
         "genres": [g.name_ru for g in t.genres],
         "rating": _rating(t) or 0,
-        "poster": t.poster_url,
+        "poster": t.poster_url if not is_tmdb_url(t.poster_url) else None,
         "wide": wide[0] if wide else None,
         "wideList": wide,
         # первые кадры ленты «Кадры» — их показывает всплывающее
@@ -211,8 +218,9 @@ async def _home_build(db) -> dict:
     top = rows_data["trend"] or list(await db.scalars(
         base.order_by(rated.desc(), Title.id).limit(13)))
     if top:
-        with_wide = [t for t in top if t.wide_urls]
-        top = with_wide + [t for t in top if not t.wide_urls]
+        # «с широким кадром» = с живым (не-TMDB) широким кадром
+        with_wide = [t for t in top if drop_tmdb_urls(t.wide_urls)]
+        top = with_wide + [t for t in top if not drop_tmdb_urls(t.wide_urls)]
     hero_cards = top[:5] if top else []
 
     row_titles: list[Title] = []
@@ -725,7 +733,7 @@ async def _collection_card(db, c: Collection, posters: dict, user_flag: bool = F
     if user_flag:
         card["user"] = True
     for t in cards:
-        posters[str(t.id)] = t.poster_url
+        posters[str(t.id)] = t.poster_url if not is_tmdb_url(t.poster_url) else None
     if c.cover_url and cards:
         posters[str(cards[0].id)] = c.cover_url
     return card

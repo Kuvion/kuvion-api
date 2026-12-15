@@ -31,6 +31,7 @@ from sqlalchemy.orm import selectinload
 from app.core.config import get_settings
 from app.models.catalog import Country, ExternalId, Genre, Title, TitleCountry, TitleGenre
 from app.services.cache import cache_get, cache_set
+from app.services.images import drop_tmdb_urls, is_tmdb_url
 from app.services.normalize import best_description, normalize_title
 
 log = logging.getLogger("kuvion")
@@ -167,15 +168,21 @@ async def kinopoisk_search_items(q: str, db: AsyncSession) -> list[dict]:
 
 def _fill_existing(title: Title, card: dict) -> None:
     """Дозаполнить существующий тайтл (консервативное слияние, как
-    merge_fields): названия/год/постер — только если пусто, описания —
-    длиннейшее, рейтинги — свежие."""
+    merge_fields): названия/год — только если пусто, описания —
+    длиннейшее, рейтинги — свежие.
+
+    Картинки — Кинопоиск первичен (решение владельца): постер КП
+    перезаписывает TMDB-заглушку (image.tmdb.org части посетителей не
+    грузится), а широкий кадр КП идёт первым, TMDB-фоны убираются."""
     if not title.name_orig and card.get("name_orig"):
         title.name_orig = card["name_orig"]
     if not title.year and card.get("year"):
         title.year = card["year"]
     if not title.end_year and card.get("end_year"):
         title.end_year = card["end_year"]
-    if not title.poster_url and card.get("poster"):
+    if card.get("poster") and (
+        not title.poster_url or is_tmdb_url(title.poster_url)
+    ):
         title.poster_url = card["poster"]
     if not title.age_rating and card.get("age_rating"):
         title.age_rating = card["age_rating"]
@@ -183,8 +190,12 @@ def _fill_existing(title: Title, card: dict) -> None:
         title.duration_min = card["duration_min"]
     title.description = best_description(title.description, card.get("description"))
 
-    if card.get("cover") and card["cover"] not in (title.wide_urls or []):
-        title.wide_urls = [card["cover"], *(title.wide_urls or [])][:6]
+    # широкий кадр: обложка КП первой, TMDB-фоны не остаются
+    wide = drop_tmdb_urls(title.wide_urls)
+    if card.get("cover") and card["cover"] not in wide:
+        wide = [card["cover"], *wide][:6]
+    if wide != (title.wide_urls or []):
+        title.wide_urls = wide
 
     # рейтинги: свежий источник перезаписывает (kp — первичный, как в старом)
     extra = dict(title.extra or {})
@@ -487,8 +498,6 @@ async def _enrich_one(db: AsyncSession, provider, card: dict) -> None:
         return
 
     _fill_existing(title, full)
-    if not title.poster_url and full.get("poster"):
-        title.poster_url = full["poster"]
 
     # сериал без end_year → выходит (как в старом каталоге по endYear)
     if full.get("is_serial") and not full.get("end_year"):

@@ -58,6 +58,88 @@ async def create_all() -> None:
     await ensure_search_support()
     await ensure_catalog_columns()
     await ensure_user_columns()
+    await ensure_kinopoisk_images()
+
+
+async def ensure_kinopoisk_images() -> int:
+    """Картинки каталога — только с Кинопоиска (решение владельца).
+
+    Тайтлы, созданные мостом TMDB→КП (services/home_feed → tmdb_seed),
+    получали постер и широкий кадр с CDN image.tmdb.org — у части
+    посетителей он не загружается, и «Продолжить смотреть»/hero главной
+    показывали мёртвые картинки. Идемпотентная разовая замена в данных:
+      • poster_url с image.tmdb.org → стабильный постер Кинопоиска
+        https://kinopoiskapiunofficial.tech/images/posters/kp/{kp_id}.jpg
+        (адрес-редирект самого сервиса, без расхода квоты API);
+      • из wide_urls TMDB-ссылки убираются (широкий кадр приходит с
+        полной карточкой КП — coverUrl; до этого карточки показывают
+        постер, hero собирается из тайтлов с живыми wide);
+      • кэш главной (spaces_home_v2) сбрасывается — в нём лежали уже
+        собранные карточки со старыми TMDB-ссылками.
+
+    Новые записи TMDB-картинки больше не получают (tmdb_seed), поэтому
+    повторный запуск ничего не находит. Возвращает число тайтлов.
+    """
+    from sqlalchemy import or_, select
+
+    from app.models.catalog import ExternalId, Title
+    from app.services.images import drop_tmdb_urls, is_tmdb_url, kp_poster_url
+
+    pat = "%image.tmdb.org%"
+    wide_cond = (
+        text("wide_urls::text LIKE :p") if get_settings().is_postgres
+        else text("wide_urls LIKE :p")   # SQLite хранит JSON как TEXT
+    )
+
+    total = 0
+    try:
+        sm = get_sessionmaker()
+        async with sm() as session:
+            rows = (await session.execute(
+                select(Title.id, Title.poster_url, Title.wide_urls).where(or_(
+                    Title.poster_url.like(pat),
+                    wide_cond.bindparams(p=pat),
+                ))
+            )).all()
+            if not rows:
+                return 0
+            ids = [r.id for r in rows]
+            kp_rows = (await session.execute(
+                select(ExternalId.title_id, ExternalId.value).where(
+                    ExternalId.source == "kinopoisk",
+                    ExternalId.title_id.in_(ids),
+                )
+            )).all()
+            kp_by_title = {tid: (val or "").strip() for tid, val in kp_rows}
+
+            for r in rows:
+                t = await session.get(Title, r.id)
+                if t is None:
+                    continue
+                changed = False
+                if is_tmdb_url(t.poster_url):
+                    t.poster_url = kp_poster_url(kp_by_title.get(t.id))  # None → без постера
+                    changed = True
+                wide = drop_tmdb_urls(t.wide_urls)
+                if wide != (t.wide_urls or []):
+                    t.wide_urls = wide
+                    changed = True
+                total += changed
+            # кэш главной мог хранить старые карточки со ссылками TMDB
+            from app.models.core import CacheEntry
+
+            stale = (await session.execute(
+                select(CacheEntry).where(CacheEntry.key == "spaces_home_v2")
+            )).scalars().all()
+            for row in stale:
+                await session.delete(row)
+            await session.commit()
+        if total:
+            log.info("картинки каталога: %d тайтлов переведены с TMDB на Кинопоиск", total)
+    except Exception as ex:  # noqa: BLE001 — миграция опциональна, старт не роняем
+        log.warning("замена TMDB-картинок на Кинопоиск не удалась (%s)", ex)
+        return 0
+    return total
 
 
 async def ensure_catalog_columns() -> None:

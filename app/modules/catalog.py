@@ -23,6 +23,7 @@ from app.models.manga import MANGA_KIND_RU, MangaTitle
 from app.models.players import WatchProgress
 from app.models.social import Collection, ListStatus
 from app.services.normalize import normalize_title, score_name
+from app.services.images import drop_tmdb_urls, is_tmdb_url
 from app.services.kinopoisk_search import (
     kinopoisk_search_items, kp_id_from_query, schedule_enrich, upsert_search_titles,
 )
@@ -42,7 +43,9 @@ def _rating(t: Title) -> float | None:
 
 
 def title_card(t: Title) -> dict:
-    wide = (t.wide_urls or [])
+    # картинки — только с Кинопоиска (см. services/images): TMDB-ссылки
+    # части посетителей не грузятся — не отдаём их вовсе
+    wide = drop_tmdb_urls(t.wide_urls)
     return {
         "id": t.id,
         "title": t.name_ru,
@@ -53,7 +56,7 @@ def title_card(t: Title) -> dict:
         "genres": [g.name_ru for g in t.genres],
         "country": [c.name_ru for c in t.countries],
         "rating": _rating(t) or 0,
-        "poster": t.poster_url,
+        "poster": t.poster_url if not is_tmdb_url(t.poster_url) else None,
         "wide": wide[0] if wide else None,
         # первые кадры ленты «Кадры» — их показывает всплывающее
         # превью карточки (как на странице тайтла), без запросов к API
@@ -67,7 +70,7 @@ def title_card(t: Title) -> dict:
 
 
 def title_full(t: Title, status: dict | None = None, progress: dict | None = None) -> dict:
-    wide = t.wide_urls or []
+    wide = drop_tmdb_urls(t.wide_urls)
     ratings = (t.extra or {}).get("ratings") or {}
     ext = {e.source: e.value for e in t.external}
     return {
@@ -502,7 +505,7 @@ async def title_preview(title_id: int, db: DbDep):
     t = await db.get(Title, title_id)
     if not t:
         raise ApiError("not_found", "Тайтл не найден", 404)
-    wide = t.wide_urls or []
+    wide = drop_tmdb_urls(t.wide_urls)
     return {
         "id": t.id,
         "title": t.name_ru,
