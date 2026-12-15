@@ -648,6 +648,19 @@ async def panel_catalog_list(
     }
 
 
+@router.get("/catalog/item")
+async def panel_catalog_item(id: str, db: DbDep, _admin: PanelDep):
+    """Один тайтл по id / kp-id / slug.
+
+    Редактор панели раньше качал весь каталог (page_size=10000) и искал
+    карточку на клиенте: при каталоге больше 10 000 тайтлов часть карточек
+    в первую страницу не попадала («тайтл не найден»), а сама выгрузка по
+    туннелю открывала редактор десятки секунд. Теперь — один точечный
+    запрос; id/поля совпадают с элементом /catalog/list."""
+    t = await _title_by_any(db, id)
+    return _title_item(t)
+
+
 async def _title_by_any(db: AsyncSession, ref: str) -> Title:
     """Тайтл по id, kp-id или slug — панель шлёт id как строку."""
     ref = str(ref).strip()
@@ -858,6 +871,19 @@ async def panel_manga_list(
             "pages": max(1, -(-total // page_size))}
 
 
+@router.get("/manga/item")
+async def panel_manga_item(id: str, db: DbDep, _admin: PanelDep):
+    """Одна манга по id — редактор не тянет весь список (см. /catalog/item)."""
+    try:
+        mid = int(str(id).split("-")[0])
+    except (TypeError, ValueError):
+        raise ApiError("not_found", "манга не найдена", 404)
+    m = await db.get(MangaTitle, mid)
+    if m is None:
+        raise ApiError("not_found", "манга не найдена", 404)
+    return _manga_item(m)
+
+
 class MangaCreateIn(BaseModel):
     title: str
     orig: str = ""
@@ -989,6 +1015,19 @@ async def panel_people_list(
         base.order_by(Person.id.desc()).offset((page - 1) * page_size).limit(page_size))).all()
     return {"items": [_person_item(p) for p in rows], "total": total,
             "page": page, "pages": max(1, -(-total // page_size))}
+
+
+@router.get("/people/item")
+async def panel_people_item(id: str, db: DbDep, _admin: PanelDep):
+    """Одна персона по id — редактор не тянет весь список (см. /catalog/item)."""
+    try:
+        pid = int(str(id).split("-")[0])
+    except (TypeError, ValueError):
+        raise ApiError("not_found", "персона не найдена", 404)
+    p = await db.get(Person, pid)
+    if p is None:
+        raise ApiError("not_found", "персона не найдена", 404)
+    return _person_item(p)
 
 
 class PeopleCreateIn(BaseModel):

@@ -141,6 +141,39 @@ async def _run() -> None:
         assert len(items) == 1 and items[0]["rating"] == 9.1
         assert items[0]["genres"] == ["Драма"] and items[0]["kpId"] == "42"
 
+        # один тайтл: по внутреннему id, по kp-id и по слагу; редактор панели
+        # больше не выгружает весь каталог
+        r = await client.get(f"{B}/catalog/item", params={"id": tid}, headers=KEY)
+        assert r.status_code == 200 and r.json()["id"] == tid
+        assert r.json()["title"] == "Тест" and r.json()["rating"] == 9.1
+        r = await client.get(f"{B}/catalog/item", params={"id": "42"}, headers=KEY)
+        assert r.status_code == 200 and r.json()["id"] == tid  # по kp-id
+        r = await client.get(f"{B}/catalog/item", params={"id": "999999"},
+                             headers=KEY)
+        assert r.status_code == 404
+        r = await client.get(f"{B}/catalog/item", params={"id": tid})
+        assert r.status_code == 401  # без ключа не пускает
+
+        # ---------- манга: один объект ----------
+        r = await client.post(f"{B}/manga/create", headers=KEY,
+                              json={"title": "Берсерк", "author": "Миура"})
+        assert r.status_code == 200, r.text
+        mid = r.json()["id"]
+        r = await client.get(f"{B}/manga/item", params={"id": mid}, headers=KEY)
+        assert r.status_code == 200 and r.json()["title"] == "Берсерк"
+        r = await client.get(f"{B}/manga/item", params={"id": "zzz"}, headers=KEY)
+        assert r.status_code == 404
+
+        # ---------- персоны: один объект ----------
+        r = await client.post(f"{B}/people/create", headers=KEY,
+                              json={"name": "Миядзаки", "role": "director"})
+        assert r.status_code == 200, r.text
+        pid = r.json()["id"]
+        r = await client.get(f"{B}/people/item", params={"id": pid}, headers=KEY)
+        assert r.status_code == 200 and r.json()["name"] == "Миядзаки"
+        r = await client.get(f"{B}/people/item", params={"id": "nope"}, headers=KEY)
+        assert r.status_code == 404
+
         # ---------- расписание ----------
         r = await client.post(f"{B}/schedule/create", headers=KEY,
                               json={"title_id": tid, "season": 2, "episode": 7,
