@@ -227,8 +227,47 @@ var api={
   /* плееры тайтла и ссылка на поток — вне пространств (callApi):
      доступны без входа, прогресс просмотра — отдельно */
   players:function(id){return callApi('/api/v1/titles/'+encodeURIComponent(id)+'/players')},
-  resolve:function(data){return callApi('/api/v1/players/resolve',{method:'POST',body:data||{}})}
+  resolve:function(data){return callApi('/api/v1/players/resolve',{method:'POST',body:data||{}})},
+  /* ---------- «Мой список»: сохранение отметок с любой страницы ----------
+     mylistSave(id, patch): PUT /api/v1/mylist/{id} с точечными полями —
+     {status:'watching'|''}, {fav:true|false}, {score:1..10|null}.
+     Обновляем UI оптимистично (страницы меняют состояние до вызова),
+     а здесь только шлём на бэкенд; ошибка — тихо + подсказка про вход. */
+  mylistSave:function(titleId,patch){
+    if(titleId==null)return Promise.resolve(null);
+    return callApi('/api/v1/mylist/'+encodeURIComponent(String(titleId)),{
+      method:'PUT',body:patch||{}
+    }).catch(function(e){
+      console.warn('[kuvion-data] mylist не сохранён:',e&&e.message);
+      if(e&&e.status===401)mylistToast('Войдите, чтобы сохранять «Мой список»');
+    });
+  },
+  /* mylistDelete(id): убрать тайтл из списка целиком */
+  mylistDelete:function(titleId){
+    if(titleId==null)return Promise.resolve(null);
+    return callApi('/api/v1/mylist/'+encodeURIComponent(String(titleId)),{method:'DELETE'})
+      .catch(function(e){
+        console.warn('[kuvion-data] mylist не удалён:',e&&e.message);
+        if(e&&e.status===401)mylistToast('Войдите, чтобы сохранять «Мой список»');
+      });
+  }
 };
+
+/* мини-тост для общего слоя: страницы показывают свои тосты, но
+   kuvion-data загружается раньше их кода — держим свой, такой же */
+function mylistToast(msg){
+  try{
+    var box=document.getElementById('toasts');
+    if(!box){box=document.createElement('div');box.id='toasts';document.body.appendChild(box);}
+    var el=document.createElement('div');
+    el.className='toast';
+    var svg='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m22 4-10 10.01-3-3"/></svg>';
+    el.innerHTML=svg+'<span></span>';
+    el.querySelector('span').textContent=msg;
+    box.appendChild(el);
+    setTimeout(function(){el.classList.add('is-out');setTimeout(function(){el.remove()},320)},2600);
+  }catch(e){}
+}
 
 /* ---------- демо-база (снимок пространств) ---------- */
 function resolve(key){
