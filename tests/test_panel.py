@@ -19,7 +19,9 @@ from app.core.db import Base, dispose, get_engine, get_sessionmaker  # noqa: E40
 from app.core.errors import ApiError, api_error_handler  # noqa: E402
 from app.core.security import hash_password  # noqa: E402
 from app.models.users import User  # noqa: E402
+from app.modules.catalog import router as catalog_router  # noqa: E402
 from app.modules.panel import router as panel_router  # noqa: E402
+from fastapi import APIRouter  # noqa: E402
 
 
 async def run() -> None:
@@ -46,6 +48,10 @@ async def _run() -> None:
     app = FastAPI()
     app.add_exception_handler(ApiError, api_error_handler)
     app.include_router(panel_router)
+    # каталог — как на сайте (/api/v1/…), для проверки состава тайтла
+    v1 = APIRouter(prefix="/api/v1")
+    v1.include_router(catalog_router)
+    app.include_router(v1)
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -146,6 +152,7 @@ async def _run() -> None:
         r = await client.get(f"{B}/catalog/item", params={"id": tid}, headers=KEY)
         assert r.status_code == 200 and r.json()["id"] == tid
         assert r.json()["title"] == "Тест" and r.json()["rating"] == 9.1
+        assert r.json()["castIds"] == []  # состав пока пуст
         r = await client.get(f"{B}/catalog/item", params={"id": "42"}, headers=KEY)
         assert r.status_code == 200 and r.json()["id"] == tid  # по kp-id
         r = await client.get(f"{B}/catalog/item", params={"id": "999999"},
@@ -164,15 +171,43 @@ async def _run() -> None:
         r = await client.get(f"{B}/manga/item", params={"id": "zzz"}, headers=KEY)
         assert r.status_code == 404
 
-        # ---------- персоны: один объект ----------
+        # ---------- персоны: один объект + известность + состав ----------
         r = await client.post(f"{B}/people/create", headers=KEY,
-                              json={"name": "Миядзаки", "role": "director"})
+                              json={"name": "Миядзаки", "role": "director",
+                                    "photo": "https://x/miyazaki.jpg"})
         assert r.status_code == 200, r.text
         pid = r.json()["id"]
         r = await client.get(f"{B}/people/item", params={"id": pid}, headers=KEY)
         assert r.status_code == 200 and r.json()["name"] == "Миядзаки"
+        assert r.json()["photo"] == "https://x/miyazaki.jpg"
+        assert r.json()["knownFor"] == []
         r = await client.get(f"{B}/people/item", params={"id": "nope"}, headers=KEY)
         assert r.status_code == 404
+
+        # персона в «известна по» → появляется в составе тайтла
+        r = await client.post(f"{B}/people/update", headers=KEY,
+                              json={"id": pid,
+                                    "fields": {"knownFor": [tid],
+                                               "photo": "https://x/m.jpg"}})
+        assert r.json()["ok"] is True
+        r = await client.get(f"{B}/people/item", params={"id": pid}, headers=KEY)
+        assert r.json()["knownFor"] == [tid]
+        r = await client.get(f"{B}/catalog/item", params={"id": tid}, headers=KEY)
+        assert r.json()["castIds"] == [pid]
+
+        # состав тайтла из редактора тайтла (castIds) тоже сохраняется
+        r = await client.post(f"{B}/catalog/update", headers=KEY,
+                              json={"id": tid,
+                                    "fields": {"castIds": [pid],
+                                               "kodikId": "video-777"}})
+        assert r.json()["ok"] is True
+        r = await client.get(f"{B}/catalog/item", params={"id": tid}, headers=KEY)
+        assert r.json()["castIds"] == [pid]
+        assert r.json()["kodikId"] == "video-777"
+        # и виден сайтом в /api/v1/titles/{id}/people
+        r = await client.get(f"/api/v1/titles/{tid}/people")
+        assert r.status_code == 200
+        assert any(p["id"] == int(pid) for p in r.json()["castPeople"])
 
         # ---------- расписание ----------
         r = await client.post(f"{B}/schedule/create", headers=KEY,

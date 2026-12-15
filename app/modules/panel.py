@@ -36,7 +36,7 @@ from app.core.config import ROOT, get_settings
 from app.core.errors import ApiError
 from app.core.security import hash_password, make_access_token, verify_password
 from app.models.catalog import (
-    Country, ExternalId, Genre, Person, ScheduleSlot, Title, TitleCountry,
+    Country, ExternalId, Genre, Person, Role, ScheduleSlot, Title, TitleCountry,
     TitleGenre,
 )
 from app.models.manga import MangaTitle
@@ -577,7 +577,8 @@ def _title_ext(t: Title) -> dict[str, str]:
     return out
 
 
-def _title_item(t: Title, genres: list[str] | None = None) -> dict:
+def _title_item(t: Title, genres: list[str] | None = None,
+                cast: list[str] | None = None) -> dict:
     ext = _title_ext(t)
     if genres is None:
         genres = [g.name_ru for g in t.genres] if t.genres else []
@@ -590,6 +591,9 @@ def _title_item(t: Title, genres: list[str] | None = None) -> dict:
         "tmdbId": ext.get("tmdb", ""), "kodikId": ext.get("kodik", ""),
         "desc": t.description or "-", "added": _date_iso(t.created_at),
         "views": t.popularity or 0,
+        # состав «В ролях» — только для /catalog/item (списку он не нужен,
+        # выгрузка ролей сразу для 10 000 карточек — лишний JOIN)
+        "castIds": cast or [],
     }
 
 
@@ -656,9 +660,13 @@ async def panel_catalog_item(id: str, db: DbDep, _admin: PanelDep):
     карточку на клиенте: при каталоге больше 10 000 тайтлов часть карточек
     в первую страницу не попадала («тайтл не найден»), а сама выгрузка по
     туннелю открывала редактор десятки секунд. Теперь — один точечный
-    запрос; id/поля совпадают с элементом /catalog/list."""
+    запрос; id/поля совпадают с элементом /catalog/list + castIds."""
     t = await _title_by_any(db, id)
-    return _title_item(t)
+    roles = (await db.scalars(
+        select(Role).where(Role.title_id == t.id, Role.is_character.is_(False))
+        .order_by(Role.position))).all()
+    return _title_item(t, cast=[str(r.person_id) for r in roles
+                                if r.person_id])
 
 
 async def _title_by_any(db: AsyncSession, ref: str) -> Title:
@@ -689,6 +697,7 @@ class CatalogCreateIn(BaseModel):
     kpId: str | None = None
     imdbId: str | None = None
     tmdbId: str | None = None
+    kodikId: str | None = None
     desc: str | None = None
     poster: str | None = None
 
@@ -713,7 +722,8 @@ async def panel_catalog_create(data: CatalogCreateIn, db: DbDep, admin: PanelDep
         search_blob=build_search_blob(data.title), genres=[],
         external=[ExternalId(source=s, value=v) for s, v in (
             ("kinopoisk", kp), ("imdb", (data.imdbId or "").strip()),
-            ("tmdb", (data.tmdbId or "").strip())) if v],
+            ("tmdb", (data.tmdbId or "").strip()),
+            ("kodik", (data.kodikId or "").strip())) if v],
     )
     db.add(t)
     await db.commit()
@@ -766,7 +776,8 @@ async def panel_catalog_update(data: CatalogUpdateIn, db: DbDep, admin: PanelDep
             if g.id not in seen:
                 seen.add(g.id)
                 db.add(TitleGenre(title_id=t.id, genre_id=g.id))
-    for field, source in (("kpId", "kinopoisk"), ("imdbId", "imdb"), ("tmdbId", "tmdb")):
+    for field, source in (("kpId", "kinopoisk"), ("imdbId", "imdb"),
+                          ("tmdbId", "tmdb"), ("kodikId", "kodik")):
         if field in f:
             value = str(f.get(field) or "").strip()
             existing = next((e for e in (t.external or []) if e.source == source), None)
@@ -777,6 +788,20 @@ async def panel_catalog_update(data: CatalogUpdateIn, db: DbDep, admin: PanelDep
                     db.add(ExternalId(title_id=t.id, source=source, value=value))
             elif existing:
                 await db.delete(existing)
+    if isinstance(f.get("castIds"), list):
+        # состав «В ролях» — актёры/сэйю (is_character=False). Персонажей
+        # аниме (роль + сэйю) не трогаем — они приходят из источников;
+        # порядок чипов = position
+        await db.execute(delete(Role).where(
+            Role.title_id == t.id, Role.is_character.is_(False)))
+        for i, pid_raw in enumerate(f["castIds"][:30]):
+            try:
+                pid = int(str(pid_raw).split("-")[0])
+            except (TypeError, ValueError):
+                continue
+            if await db.get(Person, pid) is not None:
+                db.add(Role(title_id=t.id, person_id=pid,
+                            position=i, is_character=False))
     await db.commit()
     await _audit(db, admin["admin"], "Изменён тайтл", str(t.id),
                  ", ".join(list((f or {}).keys())[:8]))
@@ -1027,7 +1052,13 @@ async def panel_people_item(id: str, db: DbDep, _admin: PanelDep):
     p = await db.get(Person, pid)
     if p is None:
         raise ApiError("not_found", "персона не найдена", 404)
-    return _person_item(p)
+    item = _person_item(p)
+    # «Известна по»: тайтлы, где персона в составе (актёр или сэйю персонажа)
+    rows = (await db.scalars(
+        select(Role.title_id).where(Role.person_id == p.id)
+        .order_by(Role.position))).all()
+    item["knownFor"] = [str(r) for r in rows]
+    return item
 
 
 class PeopleCreateIn(BaseModel):
@@ -1038,6 +1069,7 @@ class PeopleCreateIn(BaseModel):
     born: str = ""
     realName: str = ""
     note: str = ""
+    photo: str = ""
 
 
 @router.post("/people/create")
@@ -1047,7 +1079,7 @@ async def panel_people_create(data: PeopleCreateIn, db: DbDep, admin: PanelDep):
     kind = {"seiyuu": "seiyuu"}.get(data.role, "people")
     slug = f"person:{normalize_title(data.name)[:50]}:{_rand(4).lower()}"
     p = Person(slug=slug, name_ru=data.name.strip(), name_orig=data.orig or None,
-               kind=kind, photo_url=None,
+               kind=kind, photo_url=(data.photo or "").strip() or None,
                extra={"country": data.country, "born": data.born,
                       "real_name": data.realName, "note": data.note})
     db.add(p)
@@ -1078,6 +1110,21 @@ async def panel_people_update(data: PeopleUpdateIn, db: DbDep, admin: PanelDep):
     if f.get("role"):
         p.kind = {"seiyuu": "seiyuu"}.get(f["role"], "people")
     p.search_blob = build_search_blob(p.name_ru, p.name_orig)
+    if "photo" in f:
+        p.photo_url = str(f.get("photo") or "").strip() or None
+    if isinstance(f.get("knownFor"), list):
+        # «Известна по»: роли персоны в тайтлах. Персонажей аниме (роль
+        # + сэйю) не трогаем — только «человеческие» участия
+        await db.execute(delete(Role).where(
+            Role.person_id == p.id, Role.is_character.is_(False)))
+        for i, tid_raw in enumerate(f["knownFor"][:50]):
+            try:
+                tid = int(str(tid_raw).split("-")[0])
+            except (TypeError, ValueError):
+                continue
+            if await db.get(Title, tid) is not None:
+                db.add(Role(title_id=tid, person_id=p.id,
+                            position=i, is_character=False))
     extra = p.extra or {}
     for k in ("country", "born", "realName", "note"):
         if k in f:
