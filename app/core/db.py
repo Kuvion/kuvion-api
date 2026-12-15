@@ -57,6 +57,7 @@ async def create_all() -> None:
         await conn.run_sync(Base.metadata.create_all)
     await ensure_search_support()
     await ensure_catalog_columns()
+    await ensure_user_columns()
 
 
 async def ensure_catalog_columns() -> None:
@@ -80,6 +81,39 @@ async def ensure_catalog_columns() -> None:
             )
         except Exception as ex:  # noqa: BLE001 — индекс опционален
             log.warning("индекс vote_count создать не удалось (%s) — сортировка будет медленнее", ex)
+
+
+async def ensure_user_columns() -> None:
+    """Колонки бана для админ-панели (ban_reason/banned_until, role=moderator).
+
+    create_all не меняет существующие таблицы — добавляем вручную и для
+    PostgreSQL (ALTER … IF NOT EXISTS), и для SQLite (pragma table_info).
+    """
+    cols = {
+        "ban_reason": "VARCHAR(255)",
+        "banned_until": "TIMESTAMP WITH TIME ZONE",
+    }
+    if get_settings().is_postgres:
+        async with get_engine().begin() as conn:
+            for name, decl in cols.items():
+                await conn.execute(
+                    text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {name} {decl}")
+                )
+        return
+    # SQLite: колонки из метаданных есть у новых БД; докидываем старым
+    from sqlalchemy import inspect as sa_inspect
+
+    def _sync(conn):  # noqa: ANN001
+        insp = sa_inspect(conn)
+        if "users" not in insp.get_table_names():
+            return
+        have = {c["name"] for c in insp.get_columns("users")}
+        for name, decl in cols.items():
+            if name not in have:
+                conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} {decl}"))
+
+    async with get_engine().begin() as conn:
+        await conn.run_sync(_sync)
 
 
 async def ensure_search_support() -> None:

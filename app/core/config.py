@@ -36,7 +36,9 @@ def _legacy_keys_file() -> Path:
     """api_keys.json (старый формат) — как на old-version-backend."""
     return Path(os.getenv("API_KEYS_FILE") or ROOT / "api_keys.json")
 
-# ключ в keys.json → поле настроек (пустые значения игнорируются)
+# ключ в keys.json → поле настроек (пустые значения игнорируются).
+# Значение-словарь {site:[…], builder:[…]} — пулы, как в api_keys.json
+# (так панель управления дописывает ключи в оба пула, см. app/modules/panel.py).
 KEYS_MAP = {
     "kinopoisk": "kinopoisk_token",
     "kinopoisk_token": "kinopoisk_token",
@@ -52,6 +54,13 @@ KEYS_MAP = {
     "google_client_secret": "google_client_secret",
 }
 
+# словарь-ключ keys.json → (поле site-пула, поле builder-пула)
+KEYS_POOLS_MAP = {
+    "kinopoisk": ("kinopoisk_token", "kinopoisk_builder_token"),
+    "kinopoisk_unofficial": ("kinopoisk_token", "kinopoisk_builder_token"),
+    "poiskkino": ("poiskkino_token", "poiskkino_builder_token"),
+}
+
 
 def _read_json_keys(path: Path) -> dict:
     """Прочитать JSON-файл ключей; пустой dict при отсутствии/ошибке."""
@@ -63,10 +72,27 @@ def _read_json_keys(path: Path) -> dict:
 
 
 def _flat_keys(data: dict) -> dict:
-    """Новый формат keys.json: плоский словарь ключ → значение."""
+    """keys.json (плоский или с пулами) → поля настроек.
+
+    Поддерживаемые значения:
+      • строка/список — как раньше (список → «k1,k2»);
+      • словарь {site:[…], builder:[…]} — пулы: site идёт в основное поле,
+        builder — в соответствующее builder-поле (дописывается к строке).
+    """
     out: dict[str, str] = {}
     for key, val in data.items():
-        field = KEYS_MAP.get(str(key).strip().lower())
+        k = str(key).strip().lower()
+        pools = KEYS_POOLS_MAP.get(k)
+        if isinstance(val, dict) and pools:
+            site_field, builder_field = pools
+            site_join = ",".join(str(v).strip() for v in (val.get("site") or []) if str(v).strip())
+            bld_join = ",".join(str(v).strip() for v in (val.get("builder") or []) if str(v).strip())
+            if site_join:
+                out[site_field] = site_join
+            if bld_join:
+                out[builder_field] = bld_join
+            continue
+        field = KEYS_MAP.get(k)
         if field is None or val in (None, "", []):
             continue
         if isinstance(val, list):  # kinopoisk: ["k1", "k2"] → "k1,k2"
@@ -152,6 +178,10 @@ class Settings(BaseSettings):
     port: int = 8000
     cors_origins: str = "https://kuvion.github.io"
     root_path: str = ""  # если API за префиксом прокси
+    # Локальные адреса для админ-панели (репозиторий Kuvion/admin): панель
+    # открывается с ПК как файл (Origin: null) или с localhost-сервера —
+    # разрешаем их всегда, иначе «панель не подключается» из-за CORS.
+    cors_local: bool = True
 
     # --- Google OAuth ---
     google_client_id: str = ""
@@ -275,7 +305,10 @@ class Settings(BaseSettings):
 
     @property
     def cors_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        if self.cors_local and "null" not in origins:
+            origins.append("null")  # страницы, открытые как файл (file://)
+        return origins
 
     @property
     def module_list(self) -> list[str]:

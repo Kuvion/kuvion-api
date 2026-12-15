@@ -1,4 +1,5 @@
-"""Модуль auth (ядро): регистрация (email→пароль→ник), вход, JWT, Google OAuth."""
+"""Модуль auth (ядро): регистрация (ник → пароль, email не обязателен),
+вход, JWT, Google OAuth."""
 import re
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,9 @@ HANDLE_RE = re.compile(r"^[a-z0-9_]{2,20}$")
 
 
 class RegisterIn(BaseModel):
-    email: EmailStr
+    # email не обязателен: письма не отправляем, адрес нужен только как
+    # запасной способ входа. Без email аккаунт живёт на «ник + пароль».
+    email: EmailStr | None = None
     password: str = Field(min_length=6, max_length=128)
     handle: str = Field(min_length=2, max_length=20)
 
@@ -64,7 +67,11 @@ class RefreshIn(BaseModel):
 
 
 def user_public(u: User) -> dict:
-    plus = bool(u.plus_until and u.plus_until > datetime.now(timezone.utc))
+    # SQLite отдаёт naive-datetime (считаем UTC), Postgres — aware
+    plus_until = u.plus_until
+    if plus_until and not plus_until.tzinfo:
+        plus_until = plus_until.replace(tzinfo=timezone.utc)
+    plus = bool(plus_until and plus_until > datetime.now(timezone.utc))
     return {
         "id": u.id, "handle": u.handle, "displayName": u.display_name,
         "avatar": u.avatar_url, "email": u.email, "role": u.role,
@@ -87,14 +94,20 @@ def issue_tokens(db, user: User) -> dict:
 
 @router.post("/register")
 async def register(data: RegisterIn, db: DbDep):
+    from app.services.admin_state import registration_open
+
+    allowed, why = await registration_open(db)
+    if not allowed:
+        raise ApiError("registration_closed", why, 403)
     handle = data.handle.lower()
     if not HANDLE_RE.match(handle):
         raise ApiError("bad_handle", "Ник: 2-20 символов, латиница, цифры и _", 422)
-    if await db.scalar(select(User).where(User.email == data.email.lower())):
+    email = (data.email or "").strip().lower() or None
+    if email and await db.scalar(select(User).where(User.email == email)):
         raise ApiError("email_taken", "Этот email уже занят", 409)
     if await db.scalar(select(User).where(User.handle == handle)):
         raise ApiError("handle_taken", "Этот ник уже занят", 409)
-    user = User(email=data.email.lower(), password_hash=hash_password(data.password),
+    user = User(email=email, password_hash=hash_password(data.password),
                 handle=handle, display_name=handle)
     db.add(user)
     await db.flush()

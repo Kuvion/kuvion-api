@@ -75,8 +75,17 @@ async def lifespan(_app: FastAPI):
     except Exception as _ex:  # noqa: BLE001 — прогрев не должен ронять старт
         print(f"[kuvion] прогрев главной пропущен: {_ex}", flush=True)
 
+    # автобэкапы админ-панели (политика daily/weekly — раздел «Бэкапы»)
+    backup_task = None
+    try:
+        from app.modules.panel import backups_auto_loop
+
+        backup_task = asyncio.create_task(backups_auto_loop())
+    except Exception as _ex:  # noqa: BLE001 — бэкапы не должны ронять старт
+        print(f"[kuvion] автобэкапы пропущены: {_ex}", flush=True)
+
     yield
-    for task in (tmdb_task, warm_task):
+    for task in (tmdb_task, warm_task, backup_task):
         if task is not None and not task.done():
             task.cancel()
 
@@ -109,10 +118,19 @@ def create_app() -> FastAPI:
     )
     if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
         cors_kwargs["allow_private_network"] = True
+    # админ-панель на ПК (Kuvion/admin) может быть открыта с локального
+    # сервера на любом порту — разрешаем localhost целиком
+    if cfg.cors_local:
+        cors_kwargs["allow_origin_regex"] = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
     app.add_middleware(CORSMiddleware, **cors_kwargs)
 
     include_modules()
     app.include_router(api)
+    # Боевой слой API админ-панели владельца (репозиторий Kuvion/admin,
+    # контракт /api/admin/* — без версии). Живёт отдельно от /api/v1.
+    from app.modules.panel import router as panel_router
+
+    app.include_router(panel_router)
 
     app.add_exception_handler(ApiError, api_error_handler)
     app.add_exception_handler(RequestValidationError, validation_handler)

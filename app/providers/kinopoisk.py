@@ -33,6 +33,50 @@ class _KeyState:
         return not (self.exhausted_until and self.exhausted_until > datetime.now(timezone.utc))
 
 
+# Статистика расхода ключей для админ-панели (модуль app.modules.panel):
+# KEY_USAGE — счётчики за сегодня {token: {used, day}}, обнуляются сами при
+# смене дня; KEY_HISTORY — счётчики за прошлые дни {(day, api, pool): count}.
+# Живут в памяти процесса (пока бэкенд запущен), панель забирает их оттуда.
+KEY_USAGE: dict[str, dict] = {}
+KEY_HISTORY: dict[tuple, int] = {}
+
+
+def key_usage(token: str) -> int:
+    """Запросов этим ключом сегодня (для панели)."""
+    row = KEY_USAGE.get(token)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if not row or row.get("day") != today:
+        return 0
+    return int(row.get("used") or 0)
+
+
+def _bump_key_usage(token: str, pool: str, api: str = "api1", n: int = 1) -> None:
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    row = KEY_USAGE.get(token)
+    if row and row.get("day") != today:
+        # день сменился — сегодняшний счётчик уходит в историю
+        KEY_HISTORY[(row["day"], api, pool)] = KEY_HISTORY.get((row["day"], api, pool), 0) + row.get("used", 0)
+        row = None
+    if row is None:
+        row = {"used": 0, "day": today}
+        KEY_USAGE[token] = row
+    row["used"] = int(row.get("used") or 0) + n
+    KEY_HISTORY[(today, api, pool)] = KEY_HISTORY.get((today, api, pool), 0) + n
+
+
+def reset_key_usage(tokens: list[str] | None = None) -> int:
+    """Сброс дневных счётчиков (панель: «сбросить день»). Возвращает число."""
+    if tokens is None:
+        tokens = list(KEY_USAGE.keys())
+    n = 0
+    for t in tokens:
+        row = KEY_USAGE.get(t)
+        if row and row.get("used"):
+            n += 1
+        KEY_USAGE[t] = {"used": 0, "day": datetime.now(timezone.utc).strftime("%Y-%m-%d")}
+    return n
+
+
 def _to_float(value) -> float | None:
     """Рейтинг Кинопоиска бывает числом и строкой («8.5»/«null»)."""
     if value in (None, "", "null", 0, "0", "0.0"):
@@ -149,9 +193,10 @@ class KinopoiskProvider(Provider):
     async def _request(self, path: str, params: dict | None = None) -> dict:
         last_error: ApiError | None = None
         for _ in range(len(self._site) + len(self._builder)):
-            key = self._pick()
-            if key is None:
+            picked = self._pick()
+            if picked is None:
                 break
+            key, pool = picked
             await self.limiter.wait()
             self.client.headers["X-API-KEY"] = key.token
             try:
@@ -166,19 +211,23 @@ class KinopoiskProvider(Provider):
                 raise ApiError("not_found", "kinopoisk: не найдено", 404)
             if r.status_code >= 400:
                 raise ApiError("provider_error", f"kinopoisk: {r.status_code} {r.text[:120]}", 502)
+            _bump_key_usage(key.token, pool)
             return r.json()
         raise last_error or ApiError("no_token", "kinopoisk: нет доступных ключей", 503)
 
-    def _pick(self) -> _KeyState | None:
-        """Очередной доступный ключ: пул сайта, при исчерпании — builder."""
-        for pool in (self._site, self._builder):
+    def _pick(self) -> tuple[_KeyState, str] | None:
+        """Очередной доступный ключ: пул сайта, при исчерпании — builder.
+
+        Возвращает (ключ, имя пула site|builder) — имя пула нужно для
+        статистики расхода в админ-панели."""
+        for pool_name, pool in (("site", self._site), ("builder", self._builder)):
             if not pool:
                 continue
             for _ in range(len(pool)):
                 key = pool[self._idx % len(pool)]
                 self._idx += 1
                 if key.available:
-                    return key
+                    return key, pool_name
         return None
 
     # ---------- эндпоинты ----------

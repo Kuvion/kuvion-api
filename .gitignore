@@ -43,3 +43,4 @@ legacy_state_report.json
 # GUI-лаунчер (launcher.pyw): локальные настройки и логи
 manager_settings.json
 manager_crash.log
+backups/

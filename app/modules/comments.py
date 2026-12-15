@@ -27,7 +27,9 @@ def comment_public(c: Comment, u: User | None, liked: bool = False) -> dict:
     if c.created_at:
         delta = now - c.created_at.replace(tzinfo=timezone.utc)
         hours = round(delta.total_seconds() / 3600, 1)
-    plus = bool(u and u.plus_until and u.plus_until > now)
+    plus = bool(u and u.plus_until and
+                (u.plus_until if u.plus_until.tzinfo
+                 else u.plus_until.replace(tzinfo=timezone.utc)) > now)
     return {
         "id": c.id,
         "u": u.handle if u else "удалён",
