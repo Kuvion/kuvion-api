@@ -231,6 +231,47 @@ def server_python() -> Path:
         return VENV_PY
     return Path(sys.executable)
 
+
+# --- Маркер «.venv проверен и готов» --------------------------------
+# Полная проверка .venv — subprocess-импорт pydantic/sqlalchemy/… —
+# на Windows с антивирусом занимает 10–60 секунд и выполнялась при
+# КАЖДОМ запуске лаунчера, причём в потоке окна («старт стал слишком
+# долгим»). Теперь после успешной проверки пишем маркер с отпечатком
+# requirements.txt (mtime+size); пока зависимости не менялись,
+# .venv считается готовым мгновенно, без subprocess.
+
+def _venv_stamp_path() -> Path:
+    return BASE_DIR / ".venv" / ".kuvion_ready"
+
+
+def _venv_stamp_value() -> str:
+    try:
+        st = REQUIREMENTS.stat()
+        return f"{int(st.st_mtime_ns)}:{st.st_size}"
+    except OSError:
+        return ""
+
+
+def _venv_stamp_ok() -> bool:
+    value = _venv_stamp_value()
+    if not value:
+        return False
+    try:
+        return _venv_stamp_path().read_text(
+            encoding="utf-8").strip() == value
+    except OSError:
+        return False
+
+
+def _venv_stamp_write() -> None:
+    try:
+        value = _venv_stamp_value()
+        if value:
+            _venv_stamp_path().write_text(value, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def venv_ready(log=None) -> bool:
     """Быстрая проверка: .venv есть и ВСЕ зависимости бэкенда на месте.
 
@@ -245,9 +286,15 @@ def venv_ready(log=None) -> bool:
     (раньше проверяли «import pyjwt», которого не существует, и .venv
     вечно считался «неполным»: ложная установка зависимостей при каждом
     запуске).
+
+    Маркер .venv/.kuvion_ready: пока requirements.txt не менялся с
+    последней успешной проверки, повторный subprocess не запускаем —
+    старт лаунчера мгновенный.
     """
     if not VENV_PY.exists():
         return False
+    if _venv_stamp_ok():
+        return True
     try:
         r = subprocess.run(
             [str(VENV_PY), "-c",
@@ -257,11 +304,14 @@ def venv_ready(log=None) -> bool:
             creationflags=hidden_creationflags(),
             timeout=60,
         )
-        if r.returncode != 0 and log:
+        if r.returncode == 0:
+            _venv_stamp_write()
+            return True
+        if log:
             tail = (r.stdout or b"").decode("utf-8", errors="replace").strip()[-300:]
             if tail:
                 log("SETUP", f".venv не хватает зависимостей: {tail}")
-        return r.returncode == 0
+        return False
     except subprocess.TimeoutExpired:
         if log:
             log("ERROR", "Проверка .venv не уложилась в 60 секунд — "
@@ -327,6 +377,7 @@ def _pip_install(log) -> bool:
             log("ERROR", f"pip install завершился с кодом {code}.")
             return False
     log("SETUP", "Зависимости установлены.")
+    _venv_stamp_write()
     return True
 
 
@@ -843,7 +894,7 @@ class ProcessManager:
     # SERVER
     # --------------------------------------------------------
 
-    def start_server(self):
+    def start_server(self, _from_bootstrap=False):
         if self.server_running():
             self.log("LAUNCHER", "Сервер уже запущен.")
             return
@@ -862,13 +913,18 @@ class ProcessManager:
             )
             return
 
-        # Подготовка (.venv и/или БД) — в фоне, чтобы окно не подвисало
+        # Подготовка (.venv и БД) — всегда в фоновом потоке. Раньше
+        # проверка .venv (subprocess-импорт всех зависимостей — до 60
+        # секунд на Windows с антивирусом) выполнялась в потоке окна:
+        # лаунчер подвисал и «старт был слишком долгим». Теперь проверка
+        # всегда идёт в рабочем потоке; при готовом окружении (маркер
+        # .venv/.kuvion_ready) она почти мгновенная.
         if self._bootstrapping:
             self.log("LAUNCHER", "Подготовка (.venv / база) ещё идёт — подожди.")
             return
-        if not venv_ready(self.log) or check_db()[1] == "error":
+        if not _from_bootstrap:
             self._bootstrapping = True
-            self.log("LAUNCHER", "Готовлю окружение: .venv и база данных...")
+            self.log("LAUNCHER", "Проверяю окружение: .venv и база данных…")
             threading.Thread(
                 target=self._bootstrap_and_start, daemon=True
             ).start()
@@ -1052,7 +1108,7 @@ class ProcessManager:
         finally:
             self._bootstrapping = False
         if ok:
-            self.start_server()
+            self.start_server(_from_bootstrap=True)
         else:
             self.signals.error.emit(
                 "Не удалось подготовить окружение.\n\n"
