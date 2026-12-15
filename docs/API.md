@@ -92,7 +92,7 @@ Interactive-документация: `/api/docs` (Swagger).
 | POST | `/auth/login` | `{email, password}` — email **или ник**; старые пароли (из cache.db) проверяются легаси-алгоритмами и перехэшируются |
 | POST | `/auth/refresh` | ротация refresh-токена |
 | POST | `/auth/logout` | отзыв refresh-токена |
-| GET | `/auth/google/start`, `/auth/google/callback` | OAuth (нужны GOOGLE_CLIENT_ID/SECRET + PUBLIC_API_URL) |
+| GET | `/auth/google/start`, `/auth/google/callback` | OAuth, redirect_uri стабильный `GOOGLE_REDIRECT_URI` (по умолчанию `https://kuvion.github.io/api/auth/google/callback`); нужен GOOGLE_CLIENT_ID/SECRET |
 | GET | `/users/me` | профиль |
 | PATCH | `/users/me` | правка профиля |
 | GET/PUT | `/users/me/settings` | настройки фронта |

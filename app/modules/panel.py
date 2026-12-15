@@ -7,7 +7,8 @@
 расписание, ключи API, сборщик каталога, доступ, настройки, журнал, бэкапы.
 
 Доступ (как у /api/v1/admin/*, но в формате панели):
-  • ключ панели: пароль = ADMIN_KEY (keys.json «admin_key» / .env) — роль owner;
+  • ключ панели: пароль = ADMIN_KEY (keys.json «admin_key» / .env / старый
+    api_keys.json «admin → password») — роль owner;
   • сайт-аккаунт: логин+пароль, роль admin → owner, moderator → moderator.
 Токен панель шлёт как Authorization: Bearer (после входа или полем «токен»).
 

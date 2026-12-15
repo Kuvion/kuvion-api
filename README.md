@@ -116,8 +116,9 @@ copy .env.example .env
   `api-url.json` (`https://…trycloudflare.com`).
 
 **Ключ** — значение `ADMIN_KEY` из `.env` (или `admin_key` из `keys.json`).
-Без ключа панель пускает аккаунт сайта с ролью admin (роль выдаётся в
-панели: Пользователи → Роль).
+Со старым `api_keys.json` ключ берётся из секции `admin → password` —
+пароль старой админки работает без изменений. Без ключа панель пускает
+аккаунт сайта с ролью admin (роль выдаётся в панели: Пользователи → Роль).
 
 **Возможности:** сводка (счётчики, состояние кэша, ключи провайдеров);
 тайтлы — поиск/правка всех полей карточки (кадры, жанры, страны, рейтинги),
@@ -145,7 +146,8 @@ copy .env.example .env
      `api-url.json`, если бэкенд не на этом ПК);
    - Сохранить.
 4. Войди. **Логин** — любой (например `admin`), **пароль** — значение
-   `ADMIN_KEY` из `.env` / `admin_key` из `keys.json`. Так ты входишь
+   `ADMIN_KEY` из `.env` / `admin_key` из `keys.json` / `admin → password`
+   из старого `api_keys.json` (пароль старой админки). Так ты входишь
    владельцем; можно завести отдельных админов/модераторов в разделе
    «Админы» (это аккаунты сайта с ролью admin/moderator — вход в панель
    тем же логином и паролем).
@@ -181,21 +183,32 @@ CORS: панель, открытая как файл (Origin `null`) и с `loca
 
 ### Вход через Google (бесплатно, без платных сервисов)
 
-1. [console.cloud.google.com](https://console.cloud.google.com) → новый
-   проект (любое имя).
-2. **APIs & Services → OAuth consent screen** → External → укажи название
-   (Kuvion), свои тестовые пользователи (или опубликуй для всех).
-3. **Credentials → Create credentials → OAuth client ID** → тип **Web
-   application**. В «Authorized redirect URIs» добавь
-   `https://<твой-туннель>.trycloudflare.com/api/v1/auth/google/callback`
-   (адрес туннеля меняется — тогда дописывай новый URI сюда же; Google
-   требует точного совпадения https).
-4. Клиент откроет Client ID и Client Secret — положи их в `keys.json`:
-   `"google_client_id": "…", "google_client_secret": "…"`, а в `.env` —
-   внешний адрес бэкенда `PUBLIC_API_URL=https://<твой-туннель>.trycloudflare.com`
-   (лаунчер выставляет его сам). Перезапусти бэкенд.
+redirect_uri **стабильный и не зависит от туннеля** (адрес туннеля меняется
+при каждом запуске — такой URI в Google не зарегистрируешь): Google
+возвращает пользователя на `https://kuvion.github.io/api/auth/google/callback`,
+там 404.html сайта перехватывает путь и пересылает код бэкенду (адрес — из
+api-url.json, как у самого сайта). Бэкенд обменяет код и вернёт на сайт.
+
+1. [console.cloud.google.com](https://console.cloud.google.com) → проект,
+   где уже есть клиент «MediaServer» (клиент со старого сайта подходит
+   как есть), либо новый проект.
+2. **APIs & Services → Credentials → OAuth client ID** (тип Web
+   application) → в «Authorized redirect URIs» добавь
+   `https://kuvion.github.io/api/auth/google/callback`
+   (для клиента со старого сайта просто допиши этот URI рядом со
+   старым `https://cha3er.github.io/...`).
+3. Если consent screen в режиме Testing — добавь свой Google-аккаунт в
+   **OAuth consent screen → Test users**, иначе Google впустит только
+   тестовых пользователей.
+4. Client ID и Client Secret уже лежат в `api_keys.json` (секция `google`)
+   — или `keys.json` (`google_client_id`/`google_client_secret`), или
+   `.env` (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`). После правки
+   ключей перезапусти бэкенд.
 5. Кнопка «Войти через Google» на сайте заработает сама: фронт спрашивает
    `/api/v1/config` (флаг `googleAuth`) и прячет кнопку, если ID не задан.
+
+Необычный домен фронта? Переопредели URI в `.env`:
+`GOOGLE_REDIRECT_URI=https://<твой-домен>/api/auth/google/callback`.
 
 ## Импорт старой базы
 

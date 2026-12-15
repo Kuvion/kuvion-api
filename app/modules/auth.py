@@ -160,26 +160,27 @@ async def google_start(redirect_to: str = ""):
     if not cfg.google_client_id:
         raise ApiError("disabled", "Вход через Google не настроен", 503)
     # state защищает от CSRF; redirect_to — куда вернуться после входа (фронт)
-    state = urllib.parse.quote(redirect_to or "/")
+    state = urllib.parse.quote(redirect_to or "/", safe="")
     url = (
-        f"{GOOGLE_AUTH_URL}?client_id={cfg.google_client_id}"
-        f"&redirect_uri={{CALLBACK}}&response_type=code"
+        f"{GOOGLE_AUTH_URL}?client_id={urllib.parse.quote(cfg.google_client_id, safe='')}"
+        f"&redirect_uri={urllib.parse.quote(_callback_url(), safe='')}"
+        "&response_type=code"
         f"&scope=openid%20email%20profile&state={state}"
     )
-    return {"url": url.replace("{CALLBACK}", _callback_url())}
+    return {"url": url}
 
 
 def _callback_url() -> str:
-    """redirect_uri = <текущий хост API>/api/v1/auth/google/callback.
-    В Google Cloud Console добавь этот адрес (включая туннельный домен)."""
-    cfg = get_settings()
-    # Полный внешний адрес узнаёт лаунчер; здесь — относительный путь,
-    # Google требует точный https-адрес, поэтому лаунчер публикует его
-    # в переменной окружения PUBLIC_API_URL.
-    public = getattr(cfg, "public_api_url", "") or ""
-    if public:
-        return f"{public.rstrip('/')}/api/v1/auth/google/callback"
-    return "https://SET-PUBLIC-API-URL/api/v1/auth/google/callback"
+    """Стабильный redirect_uri — всегда один и тот же, как на старой версии.
+
+    Туннель trycloudflare меняет адрес при каждом запуске — такой URI в
+    Google Console не зарегистрируешь. Поэтому колбэк живёт на GitHub
+    Pages: https://kuvion.github.io/api/auth/google/callback — 404.html
+    там перехватывает путь и пересылает код бэкенду (адрес — из
+    api-url.json, как у самого сайта). Этот же URI нужно добавить в
+    Google Cloud Console → Credentials → Authorized redirect URIs.
+    Переопределяется GOOGLE_REDIRECT_URI в .env (необычные домены)."""
+    return get_settings().google_redirect_uri.rstrip("/")
 
 
 @router.get("/google/callback")
@@ -229,7 +230,13 @@ async def google_callback(code: str = "", state: str = "/", db: DbDep = None):
     # Возврат на фронт с токенами (фронт сохранит их и обновит страницу)
     from fastapi.responses import RedirectResponse
 
-    front = cfg.cors_list[0] if cfg.cors_list else "https://kuvion.github.io"
+    # state — путь на сайте; принимаем только относительные (защита от
+    # open-redirect), всё прочее — главная
+    state = urllib.parse.unquote(state or "/")
+    if not state.startswith("/") or state.startswith("//") or "://" in state:
+        state = "/"
+    front = next((o for o in cfg.cors_list if o and o != "null"),
+                 "https://kuvion.github.io")
     sep = "&" if "?" in state else "?"
     return RedirectResponse(
         f"{front}{state}{sep}accessToken={tokens['accessToken']}&refreshToken={tokens['refreshToken']}"

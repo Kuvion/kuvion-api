@@ -15,7 +15,9 @@
       Пулы ключей как на старой версии: site_keys — сайт (поиск, карточки),
       builder_keys — отдельный пул сборщика каталога (не ест лимиты сайта;
       на новом бекенде используется как аварийный фолбэк, когда site-ключи
-      исчерпаны). admin/telegram/limits игнорируются.
+      исчерпаны). admin.password = пароль старой админки — становится ключом
+      панели ADMIN_KEY (логин в панель: любой, пароль — этот). telegram/limits
+      игнорируются.
 """
 import json
 import os
@@ -134,6 +136,12 @@ def _legacy_keys(data: dict) -> dict:
     if data.get("tmdb"):
         out["tmdb_token"] = str(data["tmdb"]).strip()
 
+    # Пароль старой админки (admin.password) → ключ панели ADMIN_KEY:
+    # владелец входит в новую панель тем же паролем, что и на старом сайте.
+    admin = data.get("admin") or {}
+    if isinstance(admin, dict) and str(admin.get("password") or "").strip():
+        out["admin_key"] = str(admin["password"]).strip()
+
     google = data.get("google") or {}
     if isinstance(google, dict):
         if google.get("client_id"):
@@ -186,7 +194,13 @@ class Settings(BaseSettings):
     # --- Google OAuth ---
     google_client_id: str = ""
     google_client_secret: str = ""
-    public_api_url: str = ""  # внешний адрес API (туннель) — для OAuth redirect_uri
+    # Стабильный redirect_uri (как на старой версии): туннель trycloudflare
+    # меняет адрес при каждом запуске — такой URI в Google Console не
+    # зарегистрировать. Поэтому колбэк всегда живёт на GitHub Pages
+    # (404.html перехватывает /api/auth/google/callback и пересылает код
+    # бэкенду, адрес бэкенда узнаёт из api-url.json как сам сайт).
+    google_redirect_uri: str = "https://kuvion.github.io/api/auth/google/callback"
+    public_api_url: str = ""  # внешний адрес API (туннель) — справочно
 
     # --- GitHub (публикация api-url.json) ---
     github_token: str = ""
