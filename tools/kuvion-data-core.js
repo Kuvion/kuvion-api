@@ -244,6 +244,63 @@ function loadAssets(srcs,done){
   })();
 }
 
+/* ---------- средний клик (колёсико): открыть в новой вкладке ----------
+   Карточки тайтлов — это <article>/строки с JS-навигацией (location.href),
+   поэтому браузер сам по себе средней кнопкой их не открывает. Глушим
+   автоскролл на mousedown и открываем адрес карточки по auxclick.
+   Реальные ссылки (актёры — .char-card--link) браузер обрабатывает сам —
+   до этого обработчика они не доходят.
+   Поддержаны: карточки тайтлов (.poster-card/.cw-card) на всех страницах
+   (главная, каталог, поиск, тайтл, персона, манга, подборки, плюс,
+   уведомления), hero-слайд, карточки подборок (.col-card → /collections/?c=),
+   строки «моего списка» (.mlr: тайтл/манга/подборка), строки расписания (.rw),
+   подсказки поиска (.sr-item с data-href). Ctrl/Cmd+клик — тоже новая вкладка. */
+(function(){
+  var CARD_SEL='.poster-card,.cw-card,.hero-slide,.col-card,.mlr,.rw,.sr-item';
+  function cardFrom(e){
+    /* клик по кнопке/ссылке внутри карточки (точки состояния, избранное,
+       меню) оставляем самому элементу — как настоящие ссылки */
+    if(e.target.closest&&e.target.closest('button,a,input,select,textarea'))return null;
+    return e.target.closest&&e.target.closest(CARD_SEL);
+  }
+  function cardHref(el){
+    if(el.classList.contains('sr-item'))
+      return el.dataset&&el.dataset.href||null;
+    if(el.classList.contains('mlr')){
+      var kind=el.dataset.kind,id=el.dataset.id;
+      if(kind==='coll')return '/collections/?c='+encodeURIComponent(id);
+      if(kind==='manga')return '/manga/?m='+encodeURIComponent(id);
+      return id?'/title/?id='+encodeURIComponent(id):null;
+    }
+    if(el.classList.contains('col-card'))
+      return el.dataset&&el.dataset.coll?'/collections/?c='+encodeURIComponent(el.dataset.coll):null;
+    var href=el.dataset&&el.dataset.href;   /* фильмография персон: живая ссылка */
+    if(href)return href;
+    var id=el.dataset&&el.dataset.id;
+    return id?'/title/?id='+encodeURIComponent(id):null;
+  }
+  document.addEventListener('mousedown',function(e){
+    if(e.button!==1)return;
+    var el=cardFrom(e);
+    if(el&&cardHref(el))e.preventDefault();   /* без автоскролла */
+  },true);
+  document.addEventListener('auxclick',function(e){
+    if(e.button!==1)return;
+    var el=cardFrom(e);
+    if(!el)return;
+    var href=cardHref(el);
+    if(href){e.preventDefault();window.open(href,'_blank','noopener');}
+  });
+  /* Ctrl/Cmd + клик по карточке — новая вкладка, как по настоящей ссылке */
+  document.addEventListener('click',function(e){
+    if(e.button!==0||!(e.ctrlKey||e.metaKey))return;
+    var el=cardFrom(e);
+    if(!el)return;
+    var href=cardHref(el);
+    if(href){e.preventDefault();e.stopPropagation();window.open(href,'_blank','noopener');}
+  },true);
+})();
+
 return {
   api:api,
   page:page,

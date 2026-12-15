@@ -128,7 +128,10 @@ def _apply_keys_json(values: dict) -> None:
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    # .env ищем в КОРНЕ репозитория kuvion-api (а не в текущем каталоге
+    # запуска): тогда ADMIN_KEY/DATABASE_URL подхватываются одинаково и из
+    # start-kuvion.cmd, и из launcher.pyw, и при запуске из другой папки.
+    model_config = SettingsConfigDict(env_file=str(ROOT / ".env"), env_file_encoding="utf-8", extra="ignore")
 
     # --- БД ---
     # Прод-режим: PostgreSQL (docker-compose.yml поднимает kuvion:kuvion@localhost:5432/kuvion).

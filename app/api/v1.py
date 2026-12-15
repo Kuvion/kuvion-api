@@ -29,7 +29,14 @@ async def feature_config():
 def include_modules() -> None:
     """Подключает роутеры модулей из MODULES (ядро + расширения)."""
     settings = get_settings()
-    for name, module in load_modules(settings.module_list):
+    names = list(settings.module_list)
+    # Админ-модуль (/api/v1/admin/*, панель /admin) включаем ВСЕГДА: у части
+    # пользователей .env остался со старым списком MODULES (без «admin») —
+    # тогда панель отвечает 404 при любом ключе и «не подключается».
+    # Панель владельца не должна зависеть от устаревшего конфига.
+    if "admin" not in names:
+        names.append("admin")
+    for name, module in load_modules(names):
         router = getattr(module, "router", None)
         if router is not None:
             api.include_router(router)
