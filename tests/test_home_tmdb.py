@@ -186,8 +186,12 @@ async def run():
                     "Дюна из каталога", "Новый тренд", "Найдено по IMDb"], rows["trend"]
                 assert "Нет на Кинопоиске" not in [c["title"] for c in rows["trend"]]
                 assert rows["series"][0]["title"] == "Популярный сериал"
-                # hero — первый карточки самого популярного ряда
-                assert d["hero"][0]["title"] == "Дюна из каталога"
+                # hero — первые карточки тренда; сперва тайтлы с широкими
+                # кадрами (слайд без wide рисуется чёрным): у A нет wide
+                # (он из каталога), у B и D есть
+                assert d["hero"][0]["title"] == "Новый тренд"
+                assert {c["title"] for c in d["hero"]} == {
+                    "Дюна из каталога", "Новый тренд", "Найдено по IMDb"}, d["hero"]
 
                 # БД-first: для A не ходили в external_ids
                 tmdb_fake = FakeTmdb.LAST

@@ -99,6 +99,14 @@ async def ensure_user_columns() -> None:
                 await conn.execute(
                     text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {name} {decl}")
                 )
+        # list_status.status стал необязательным: строка может жить ради
+        # избранного/оценки без статуса (create_all это не умеет)
+        try:
+            await conn.execute(
+                text("ALTER TABLE list_status ALTER COLUMN status DROP NOT NULL")
+            )
+        except Exception as ex:  # noqa: BLE001 — миграция опциональна
+            log.warning("list_status.status NOT NULL снять не удалось (%s)", ex)
         return
     # SQLite: колонки из метаданных есть у новых БД; докидываем старым
     from sqlalchemy import inspect as sa_inspect

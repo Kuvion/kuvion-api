@@ -206,9 +206,13 @@ async def _home_build(db) -> dict:
             .limit(HOME_ROW_LIMIT)
         ))
 
-    # hero — первые карточки самого популярного ряда (как trending[0] у старой)
+    # hero — первые карточки самого популярного ряда (как trending[0] у старой);
+    # сначала тайтлы с широкими кадрами: слайд без wide рисуется чёрным
     top = rows_data["trend"] or list(await db.scalars(
         base.order_by(rated.desc(), Title.id).limit(13)))
+    if top:
+        with_wide = [t for t in top if t.wide_urls]
+        top = with_wide + [t for t in top if not t.wide_urls]
     hero_cards = top[:5] if top else []
 
     row_titles: list[Title] = []
@@ -540,6 +544,14 @@ async def space_title(db, user, key: str = "") -> dict:
 
     statuses = await _user_statuses(db, user, [x.id for x in related] + [t.id])
     status = statuses.get(t.id)
+    # оценка и избранное — из строки «Моего списка» (их видит страница
+    # тайтла: звёзды и кнопка-закладка в hero инициализируются ими)
+    score = None
+    fav = False
+    if user:
+        ls = await db.get(ListStatus, {"user_id": user.id, "title_id": t.id})
+        if ls:
+            score, fav = ls.score, ls.favorite
     prog = None
     if user:
         p = await db.get(WatchProgress, {"user_id": user.id, "title_id": t.id})
@@ -559,6 +571,8 @@ async def space_title(db, user, key: str = "") -> dict:
         "franchise": {"id": franchise.id, "title": franchise.name_ru,
                       "orig": franchise.name_orig} if franchise else None,
         "progress": prog,
+        "score": score,
+        "fav": bool(fav),
         # внешние ID плеерных агрегаторов: фронт по ID Кинопоиска ходит
         # к зеркалам Kinobox напрямую из браузера, когда серверу не
         # удалось собрать список плееров (как в старой версии сайта)
@@ -567,7 +581,9 @@ async def space_title(db, user, key: str = "") -> dict:
     })
     return {
         "status": STATUS,
-        "titles": _cards_dict(related, statuses),
+        # сам тайтл — в реестре карточек: меню состояния (⋮) на странице
+        # тайтла раньше не находило TITLES[TP.id] и молча не открывалось
+        "titles": _cards_dict([t, *related], statuses),
         "tp": tp,
         "stills": t.stills or [],
         "chars": chars,
@@ -746,15 +762,28 @@ async def space_mylist(db, user) -> dict:
     rows = await db.execute(
         select(ListStatus, Title)
         .join(Title, Title.id == ListStatus.title_id)
-        .options(selectinload(Title.genres), selectinload(Title.countries))
+        .options(selectinload(Title.genres), selectinload(Title.countries),
+                  selectinload(Title.seasons))
         .where(ListStatus.user_id == user.id)
         .order_by(desc(ListStatus.updated_at)).limit(200)
     )
-    titles, statuses = [], {}
+    cards = {}
     for st, t in rows:
-        titles.append(t)
-        statuses[t.id] = st.status
-    return {"status": STATUS, "titles": _cards_dict(titles, statuses)}
+        # строка живёт, пока есть хоть что-то: статус, избранное или оценка
+        if not (st.status or st.favorite or st.score):
+            continue
+        total = sum(s.episode_count for s in t.seasons) if t.seasons else None
+        card = space_card(t, st.status)
+        card.update({
+            "st": st.status,
+            "score": st.score,
+            "fav": st.favorite,
+            "ep": st.episodes_watched,
+            "of": total or None,   # фильмы без прогресса: фейкового «из 1» нет
+            "added": st.added_at.isoformat() if st.added_at else None,
+        })
+        cards[str(t.id)] = card
+    return {"status": STATUS, "titles": cards}
 
 
 async def space_schedule(db) -> dict:

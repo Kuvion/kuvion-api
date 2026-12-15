@@ -22,7 +22,9 @@ class ListStatus(Base):
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     title_id: Mapped[int] = mapped_column(ForeignKey("titles.id", ondelete="CASCADE"), primary_key=True)
-    status: Mapped[str] = mapped_column(String(16), index=True)  # watching|planned|watched|onhold|dropped
+    # watching|planned|watched|onhold|dropped; NULL — строка живёт
+    # только ради избранного/оценки (статус сняли, но «в избранном» оставили)
+    status: Mapped[str | None] = mapped_column(String(16), index=True, nullable=True)
     score: Mapped[int | None] = mapped_column(Integer)  # 1..10
     episodes_watched: Mapped[int] = mapped_column(Integer, default=0)
     favorite: Mapped[bool] = mapped_column(Boolean, default=False)
