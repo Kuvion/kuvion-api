@@ -57,6 +57,12 @@ _FACT_PROFESSIONS = (
 _inflight: set[int] = set()   # id тайтлов/персон в обогащении — не плодим параллель
 _staff_lock = asyncio.Lock()  # запись persons/roles — по одному (дедуп персон)
 
+# Версия формата кадров: 2 = titles.stills хранит ПРЕВЬЮ (previewUrl),
+# полные ссылки — в extra["stills_full"]. У старых строк (v1) в stills
+# лежали полные картинки — тормозившие прокрутку ленты «Кадры»; после
+# бампа версии они перекачиваются один раз при первом заходе на страницу.
+_STILLS_FMT = 2
+
 
 def title_kp_id(title: Title) -> str | None:
     """ID Кинопоиска тайтла (external «kinopoisk» либо slug kp:<id>)."""
@@ -80,12 +86,13 @@ def _marker_ok(state: dict, part: str) -> bool:
     st = (state or {}).get(part)
     if not isinstance(st, dict) or not st.get("ts"):
         return False
-    cfg = get_settings()
+    # кадры в старом формате (полные картинки в stills) — перекачиваем:
+    # после записи маркера с v=_STILLS_FMT повторных запросов нет
+    if part == "stills" and int(st.get("v") or 1) < _STILLS_FMT:
+        return False
     if st.get("n", 0) > 0:
         return True  # успех — навсегда
-    retry = cfg.kp_extras_retry_days
-    if part == "stills":
-        retry = cfg.kp_extras_stills_retry_days
+    retry = cfg_retry_days(part)
     try:  # «пусто» — пробуем снова через retry
         age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(st["ts"])).days
     except (TypeError, ValueError):
@@ -93,8 +100,16 @@ def _marker_ok(state: dict, part: str) -> bool:
     return age_days < retry
 
 
-def _set_marker(state: dict, part: str, n: int) -> None:
-    state[part] = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "n": int(n)}
+def cfg_retry_days(part: str) -> int:
+    cfg = get_settings()
+    return cfg.kp_extras_stills_retry_days if part == "stills" else cfg.kp_extras_retry_days
+
+
+def _set_marker(state: dict, part: str, n: int, v: int | None = None) -> None:
+    m: dict = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"), "n": int(n)}
+    if v is not None:
+        m["v"] = v
+    state[part] = m
 
 
 async def _has_roles(db: AsyncSession, title_id: int) -> bool:
@@ -103,8 +118,16 @@ async def _has_roles(db: AsyncSession, title_id: int) -> bool:
     ))
 
 
-async def _fetch_stills(provider, kp: str) -> list[str]:
-    """Кадры тайтла: v2.2 /films/{id}/images — ссылки на полные картинки.
+async def _fetch_stills(provider, kp: str) -> tuple[list[str], list[str]]:
+    """Кадры тайтла: v2.2 /films/{id}/images — пары (превью, полная).
+
+    Лента «Кадры» на странице тайтла показывается маленькими карточками
+    (~440px), а API отдаёт «полные» картинки на 2–3 мегапикселя — их
+    браузер декодирует при прокрутке, из-за чего страница тормозила.
+    Поэтому храним ДВА списка одинакового порядка:
+      • превью (previewUrl ~300×200) — карточки ленты, всплывающие
+        превью карточек и лёгкие эндпоинты;
+      • полные (imageUrl) — лайтбокс страницы тайтла (stillsFull).
 
     Типы пробуем по порядку kp_extras_stills_types (STILL → WALLPAPER →
     SHOOTING): у части тайтлов в STILL пусто, но есть обои/съёмки — лента
@@ -117,7 +140,8 @@ async def _fetch_stills(provider, kp: str) -> list[str]:
     types = [t.strip().upper() for t in (cfg.kp_extras_stills_types or "").split(",") if t.strip()]
     if not types:
         types = ["STILL"]
-    urls: list[str] = []
+    thumbs: list[str] = []
+    fulls: list[str] = []
     for img_type in types:
         try:
             data = await asyncio.wait_for(
@@ -128,18 +152,20 @@ async def _fetch_stills(provider, kp: str) -> list[str]:
             break
         for it in (data.get("items") or []) if isinstance(data, dict) else []:
             if isinstance(it, dict):
-                url = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
-                if url and url not in urls:
-                    urls.append(url)
-            if len(urls) >= cfg.kp_extras_stills_max:
+                full = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
+                thumb = (it.get("previewUrl") or full).strip()
+                if full and full not in fulls:
+                    fulls.append(full)
+                    thumbs.append(thumb or full)
+            if len(fulls) >= cfg.kp_extras_stills_max:
                 break
-        if urls:
+        if fulls:
             break  # первый непустой тип — хватит, квоту бережём
-    if not urls:
+    if not fulls:
         log.warning("[kp-extras] кадры kp:%s пусты во всех типах (%s) — "
                     "если так у всех тайтлов, включите метод «Изображения» "
                     "у ключа на kinopoiskapiunofficial.tech", kp, ",".join(types))
-    return urls[:cfg.kp_extras_stills_max]
+    return thumbs[:cfg.kp_extras_stills_max], fulls[:cfg.kp_extras_stills_max]
 
 
 async def _fetch_staff(provider, kp: str) -> list[dict]:
@@ -363,7 +389,10 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
 
     extra = dict(title.extra or {})
     state: dict = dict(extra.get("kp_extras") or {})
-    need_stills = not (title.stills or []) and not _marker_ok(state, "stills")
+    # кадры: собираем и повторно (v1 → v2), пока маркер не подтверждает
+    # свежий формат — в отличие от остальных частей, старые кадры не
+    # «готовы», пока не переложены превью-ссылками
+    need_stills = not _marker_ok(state, "stills")
     need_staff = not await _has_roles(db, title.id) and not _marker_ok(state, "staff")
     need_seq = (not title.franchise_id and "kp_chronology" not in extra
                 and not _marker_ok(state, "sequels"))
@@ -375,6 +404,7 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
     _inflight.add(title.id)
     try:
         facts: dict | None = None
+        stills_full: list | None = None   # полные ссылки кадров (лайтбокс)
         results = await asyncio.gather(
             _fetch_stills(provider, kp) if need_stills else _skip(),
             _fetch_staff(provider, kp) if need_staff else _skip([]),
@@ -387,9 +417,11 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
             res = results[0]
             if isinstance(res, BaseException):
                 log.info("[kp-extras] кадры kp:%s не получены: %s", kp, res)
-            elif isinstance(res, list):
-                title.stills = res
-                _set_marker(state, "stills", len(res))
+            elif isinstance(res, tuple):
+                thumbs, fulls = res
+                title.stills = thumbs
+                stills_full = fulls
+                _set_marker(state, "stills", len(fulls), v=_STILLS_FMT)
                 fetched.add("stills")
 
         if need_staff:
@@ -431,6 +463,9 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
             # в свою копию (не затираем её старым слепком)
             final = dict(title.extra or {})
             final["kp_extras"] = state
+            if stills_full is not None:
+                # полные кадры — рядом с превью в stills, для лайтбокса
+                final["stills_full"] = stills_full
             if facts:
                 merged = dict(final.get("facts") or {})
                 merged.update(facts)
@@ -616,6 +651,8 @@ async def title_extras_pending(db: AsyncSession, title: Title) -> bool:
     state = extra.get("kp_extras") or {}
     if not (title.stills or []) and not _marker_ok(state, "stills"):
         return True
+    # кадры старого формата (без превью) — тоже «не собраны»: маркер
+    # сам вернёт False, пока v < 2 (одноразовая перекачка на странице)
     if not title.franchise_id and "kp_chronology" not in extra \
             and not _marker_ok(state, "sequels"):
         return True

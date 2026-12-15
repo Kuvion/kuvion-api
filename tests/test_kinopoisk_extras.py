@@ -163,6 +163,15 @@ async def run():
                     db.add(ExternalId(title_id=(await db.scalar(
                         select(Title).where(Title.slug == "kp:301"))).id,
                         source="kinopoisk", value="301"))
+                    # тайтл «старого формата» кадров для проверки перекачки v1→v2
+                    db.add(Title(slug="kp:303", kind="film", name_ru="Старый формат",
+                                 name_orig="Legacy Stills", year=2019, rating=7.0,
+                                 vote_count=100, poster_url="https://img.kp/303.jpg",
+                                 release_status="done"))
+                    await db.flush()
+                    db.add(ExternalId(title_id=(await db.scalar(
+                        select(Title).where(Title.slug == "kp:303"))).id,
+                        source="kinopoisk", value="303"))
                     await db.execute(delete(CacheEntry))
                     await db.commit()
 
@@ -171,9 +180,16 @@ async def run():
                 assert r.status_code == 200, r.text
                 d = r.json()
 
-                # кадры
-                assert d["stills"] == ["https://img.kp/still1.jpg", "https://img.kp/still2.jpg"], d["stills"]
+                # кадры: в stills — лёгкие ПРЕВЬЮ (previewUrl) — лента
+                # «Кадры» и всплывающие панели больше не тормозят
+                # на декодировании полных картинок; полные — в stillsFull
+                # (лайтбокс), порядок списков совпадает
+                assert d["stills"] == ["https://img.kp/still1p.jpg",
+                                       "https://img.kp/still2p.jpg"], d["stills"]
                 assert d["tp"]["stills"] == d["stills"]
+                assert d["stillsFull"] == ["https://img.kp/still1.jpg",
+                                            "https://img.kp/still2.jpg"]
+                assert d["tp"]["stillsFull"] == d["stillsFull"]
 
                 # актёры: внутренний id — по нему открывается страница актёра
                 cast = d["castPeople"]
@@ -246,15 +262,42 @@ async def run():
                 # лёгкое превью: кадры для всплывающей панели на карточках
                 r = await client.get(f"/api/v1/titles/{tid}/preview")
                 assert r.status_code == 200
-                assert r.json()["stills"] == ["https://img.kp/still1.jpg",
-                                                "https://img.kp/still2.jpg"]
+                assert r.json()["stills"] == ["https://img.kp/still1p.jpg",
+                                                "https://img.kp/still2p.jpg"]
                 assert r.json()["id"] == tid
 
                 # ---------- 4) фолбэк кадров: STILL пуст → WALLPAPER ----------
                 r = await client.get("/api/v1/spaces/title", params={"id": "kp:902"})
                 assert r.status_code == 200, r.text
-                assert r.json()["stills"] == ["https://img.kp/wp1.jpg"], r.json()["stills"]
+                d902 = r.json()
+                assert d902["stills"] == ["https://img.kp/wp1p.jpg"], d902["stills"]
+                assert d902["tp"]["stillsFull"] == ["https://img.kp/wp1.jpg"]
                 assert fake.calls["images"] == 3, fake.calls  # 301 STILL + 902 STILL и WALLPAPER
+
+                # ---------- 4b) старый формат кадров (v1) перекачивается один раз ----------
+                # до v2 в stills лежали ПОЛНЫЕ картинки: при первом заходе
+                # кадры перекачиваются (превью + полные), повторный — из БД
+                async with get_sessionmaker()() as db:
+                    t303 = (await db.execute(
+                        select(Title).where(Title.slug == "kp:303"))).scalar_one()
+                    t303.stills = ["https://img.kp/old-full.jpg"]
+                    t303.extra = {"kp_extras": {
+                        "stills": {"ts": "2026-01-01T00:00:00+00:00", "n": 1},
+                        "staff": {"ts": "2026-01-01T00:00:00+00:00", "n": 2},
+                        "sequels": {"ts": "2026-01-01T00:00:00+00:00", "n": 0},
+                        "similars": {"ts": "2026-01-01T00:00:00+00:00", "n": 0}}}
+                    await db.commit()
+                before = fake.calls["images"]
+                r = await client.get("/api/v1/spaces/title", params={"id": "kp:303"})
+                assert r.status_code == 200, r.text
+                assert fake.calls["images"] == before + 1, fake.calls  # перекачали кадры
+                d303 = r.json()
+                assert d303["stills"] == ["https://img.kp/still1p.jpg",
+                                            "https://img.kp/still2p.jpg"], d303["stills"]
+                assert d303["stillsFull"] == ["https://img.kp/still1.jpg",
+                                               "https://img.kp/still2.jpg"]
+                r = await client.get("/api/v1/spaces/title", params={"id": "kp:303"})
+                assert fake.calls["images"] == before + 1, fake.calls  # повторно — из БД
 
                 # ---------- 5) карточка актёра: факты, день рождения ----------
                 pid = cast[0]["id"]

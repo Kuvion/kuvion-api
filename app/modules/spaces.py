@@ -570,6 +570,9 @@ async def space_title(db, user, key: str = "") -> dict:
     tp = space_card(t, status)
     tp.update({
         "stills": t.stills or [],
+        # полные кадры (для лайтбокса): в stills лежат лёгкие превью,
+        # а полные ссылки хранятся рядом в extra["stills_full"]
+        "stillsFull": ((t.extra or {}).get("stills_full") or []),
         "trailer": t.trailer_url,
         "age": t.age_rating,
         "duration": t.duration_min,
@@ -594,6 +597,7 @@ async def space_title(db, user, key: str = "") -> dict:
         "titles": _cards_dict([t, *related], statuses),
         "tp": tp,
         "stills": t.stills or [],
+        "stillsFull": tp["stillsFull"],
         "chars": chars,
         "castPeople": cast,
         "chronology": chronology,
@@ -650,7 +654,10 @@ async def space_person(db, person_id: int, mode: str = "people") -> dict:
             ensure_person_details, ensure_person_details_bg, person_details_pending,
         )
 
-        if person_details_pending(p):
+        # person_details_pending — корутина: без await она всегда
+        # «истинна» (объект-корутина), и досборка запускалась на КАЖДЫЙ
+        # заход — теперь проверка честная
+        if await person_details_pending(p):
             budget = get_settings().kp_extras_page_budget
             if budget <= 0:
                 await ensure_person_details(db, p)
