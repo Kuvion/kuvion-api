@@ -1,8 +1,16 @@
-/* Kuvion — слой данных v3.4: ТОЛЬКО боевой API KuvionData.
+/* Kuvion — слой данных v3.5: ТОЛЬКО боевой API KuvionData.
    Демо-данных на сайте больше нет (решение владельца): все данные
    приходят с бэкенда kuvion-api — пространства /api/v1/spaces/*,
    каталог /api/v1/titles, поиск /api/v1/search, комментарии
    /api/v1/comments/*, уведомления /api/v1/users/me/notifications.
+
+   v3.5 (страница «История» + фильмография актёров):
+   • api.history()/historyDelete()/historyClear() — история просмотров
+     аккаунта (GET/DELETE /api/v1/history): страница /history/ рисует
+     карточки с датой просмотра и крестиком удаления;
+   • api.person() теперь может вернуть filmPending=true — фильмография
+     актёра дособирается с Кинопоиска фоном, страница персоны
+     перезапрашивает пространство и дорисовывает ленту сам.
 
    v3.4 (живая досборка холодного тайтла):
    • api.title(id, fresh=true) тянет пространство МИМО SWR-кэша —
@@ -438,7 +446,18 @@ var api={
         console.warn('[kuvion-data] mylist не удалён:',e&&e.message);
         if(e&&e.status===401)mylistToast('Войдите, чтобы сохранять «Мой список»');
       });
-  }
+  },
+  /* ---------- «История» — просмотренные тайтлы аккаунта ----------
+     Запись ведёт бэкенд (PUT /players/progress — когда пользователь
+     начал смотреть), здесь страница «История» только читает и удаляет:
+     historyDelete — крестик на карточке (прогресс «Продолжить
+     просмотр» не трогает), historyClear — «Очистить историю». */
+  history:function(){return callApi('/api/v1/history')},
+  historyDelete:function(titleId){
+    if(titleId==null)return Promise.resolve(null);
+    return callApi('/api/v1/history/'+encodeURIComponent(String(titleId)),{method:'DELETE'});
+  },
+  historyClear:function(){return callApi('/api/v1/history',{method:'DELETE'})}
 };
 
 /* мини-тост для общего слоя: страницы показывают свои тосты, но
@@ -622,7 +641,7 @@ return {
      бэкенда прилетают как Error с понятным message. */
   request:callApi,
   get mode(){return live?'live':'demo'},
-  version:'3.4 · только бэкенд + SWR-кэш, предзагрузка и досборка тайтла',
+  version:'3.5 · история просмотров + filmPending персоны (канон в tools/)',
   _db:{}
 };
 })();
