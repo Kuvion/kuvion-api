@@ -279,14 +279,18 @@ async def warm_home_cache() -> None:
 
 
 async def _home_continue_watching(db, user) -> list[dict]:
-    """«Продолжить просмотр» — персональный ряд (в кэш не попадает)."""
+    """«Продолжить просмотр» — персональный ряд (в кэш не попадает).
+
+    Столько карточек, сколько храним истории (watch_history_max, 30):
+    бэкенд вытесняет старые при записи, здесь просто отдаём всё."""
+    limit = get_settings().watch_history_max
     cont: list[dict] = []
     rows = await db.execute(
         select(Title, WatchProgress)
         .join(WatchProgress, WatchProgress.title_id == Title.id)
         .options(selectinload(Title.genres), selectinload(Title.countries))
         .where(WatchProgress.user_id == user.id)
-        .order_by(desc(WatchProgress.updated_at)).limit(6)
+        .order_by(desc(WatchProgress.updated_at)).limit(limit)
     )
     for t, prog in rows:
         sub_parts = []
@@ -294,9 +298,14 @@ async def _home_continue_watching(db, user) -> list[dict]:
             sub_parts.append(f"{prog.season} сезон")
         if prog.episode:
             sub_parts.append(f"Серия {prog.episode}")
+        # без сезона/серии — тип тайтла и год (раньше любой записи без
+        # серии подписывалась «Фильм», даже сериал из iframe-плеера)
+        fallback = " · ".join(
+            p for p in (KIND_RU.get(t.kind, t.kind), str(t.year) if t.year else "") if p
+        )
         cont.append({
             "t": space_card(t),
-            "sub": " · ".join(sub_parts) or (f"Фильм · {t.year}" if t.year else ""),
+            "sub": " · ".join(sub_parts) or fallback,
             "pct": round(prog.position_pct, 3),
             "left": "Продолжить",
         })
@@ -833,8 +842,9 @@ async def space_mylist(db, user) -> dict:
 
 async def space_schedule(db) -> dict:
     """Сетка недели: слоты каталога + расписание AniLiberty (как в старой
-    версии сайта). AniLiberty тянем через кэш (anilibria_cache_ttl_min,
-    по умолчанию 30 мин) — внешних запросов к странице почти нет.
+    версии сайта). AniLiberty всегда читаем из сохранённого в БД кэша
+    (его обновляет фоновая задача schedule_sync_loop раз в сутки) —
+    внешних запросов и ожиданий на странице нет.
 
     wd в grid — 0=Пн..6=Вс: так индексирует страница расписания фронта
     (WD_SHORT[i]); склейка с каталогом — по shikimori/anilibria ID, у

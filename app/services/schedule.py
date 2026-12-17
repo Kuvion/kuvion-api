@@ -13,10 +13,13 @@ API отдаёт день недели в разных видах и вынос�
 расписания открывает страницу тайтла, работают плееры), не найденное —
 синтетическая карточка с id «anilibria:<id>».
 
-Кэш — таблица cache_entries (см. services/cache.py): свежесть
-anilibria_cache_ttl_min (30 мин), окно протухания anilibria_cache_stale_min
-(6 ч) — если API лёг, отдаём старое, страницу не ломаем.
+Кэш — таблица cache_entries (см. services/cache.py). Обновляет неделю
+фоновая задача schedule_sync_loop (раз в schedule_sync_hours, по
+умолчанию сутки): пользовательские запросы всегда читают сохранённое
+из БД мгновенно и никогда не ждут AniLiberty. Протухшую (фон не успел)
+отдаём сразу + обновление фоном (stale-while-revalidate).
 """
+import asyncio
 import logging
 import re
 from datetime import date, timedelta
@@ -26,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.models.catalog import ExternalId, Title
-from app.services.cache import cache_get, cache_set
+from app.services.cache import cache_age, cache_get, cache_set
 from app.services.normalize import normalize_title, score_name
 
 log = logging.getLogger("kuvion")
@@ -438,31 +441,95 @@ async def _apply_catalog(db: AsyncSession, week: dict) -> dict:
 
 # ---------- публичное API ----------
 
+async def refresh_anilibria_week(db: AsyncSession) -> dict | None:
+    """Принудительно собрать неделю AniLiberty и записать в кэш.
+
+    Вызывается фоновой задачей schedule_sync_loop (раз в сутки) и при
+    отсутствии сохранённых данных. None — AniLiberty недоступен."""
+    rows = await _fetch_rows_with_days()
+    week = _week_from_rows(rows) if rows else None
+    if week is None:
+        return None
+    week = await _apply_catalog(db, week)
+    await cache_set(db, CACHE_KEY, week)
+    return week
+
+
+_schedule_refresh_lock = asyncio.Lock()
+
+
+def _spawn_schedule_refresh() -> None:
+    """Обновить протухшую неделю в фоне — не блокировать ответ."""
+    if not _schedule_refresh_lock.locked():
+        asyncio.create_task(_refresh_in_background())
+
+
+async def _refresh_in_background() -> None:
+    from app.core.db import get_sessionmaker
+
+    async with _schedule_refresh_lock:
+        try:
+            async with get_sessionmaker()() as db:
+                week = await refresh_anilibria_week(db)
+                if week:
+                    log.info("[schedule] неделя обновлена фоном")
+        except Exception as ex:  # noqa: BLE001 — фон не должен ронять воркер
+            log.warning("[schedule] фоновое обновление не удалось: %s", ex)
+
+
+async def schedule_sync_loop(check_interval: float = 1800) -> None:
+    """Суточная синхронизация расписания (запускается в lifespan).
+
+    Раз в check_interval (30 мин) сверяем возраст сохранённой недели;
+    протухла старше schedule_sync_hours — обновляем. Так страница
+    расписания никогда не ждёт обращения к AniLiberty: фоновая задача
+    держит сохранённые данные свежими, а пользователи читают их из БД.
+    Первый проход сразу после старта закрывает простои (ПК был выключен
+    ночью — утренний посетитель получает свежую неделю мгновенно)."""
+    from app.core.db import get_sessionmaker
+
+    period = max(1, get_settings().schedule_sync_hours) * 3600
+    while True:
+        try:
+            async with get_sessionmaker()() as db:
+                age = await cache_age(db, CACHE_KEY)
+                if age >= period:
+                    week = await refresh_anilibria_week(db)
+                    if week:
+                        log.info("[schedule] неделя обновлена (возраст %.1f ч)",
+                                 age / 3600)
+        except Exception as ex:  # noqa: BLE001 — цикл не должен падать
+            log.warning("[schedule] синхронизация не удалась: %s", ex)
+        await asyncio.sleep(check_interval)
+
+
 async def anilibria_week_cached(db: AsyncSession) -> dict | None:
-    """Неделя AniLiberty в формате старой версии, из кэша или API.
+    """Неделя AniLiberty в формате старой версии — из сохранённого кэша.
 
     {days: [{key,label,date,isToday,items:[release]}], yesterday, today, tomorrow};
     у каждого items[i]: поля релиза + matchedId + card (карточка каталога
     или заглушка, card._schedule = {time, ep, fin, src}).
-    None — данных нет (API лёг и кэша не было).
-    """
-    cfg = get_settings()
-    ttl = cfg.anilibria_cache_ttl_min * 60
-    stale = cfg.anilibria_cache_stale_min * 60
 
-    cached = await cache_get(db, CACHE_KEY, ttl)
+    Обновления делает фоновая задача (schedule_sync_loop, раз в сутки):
+    пользовательские запросы наружу не ходят. Записи нет совсем (первый
+    запуск) — собираем сейчас; протухла (фон не успел) — отдаём старую
+    сразу, обновление уходит фоном (stale-while-revalidate)."""
+    cfg = get_settings()
+    fresh = cfg.schedule_sync_hours * 3600
+    stale = cfg.schedule_stale_days * 86400
+
+    cached = await cache_get(db, CACHE_KEY, stale)
     if cached:
+        if await cache_age(db, CACHE_KEY) > fresh:
+            _spawn_schedule_refresh()   # протухла — обновим фоном
         return cached
 
-    rows = await _fetch_rows_with_days()
-    week = _week_from_rows(rows) if rows else None
-    if week is None:
-        old = await cache_get(db, CACHE_KEY, stale)  # API лёг — отдаём старое
-        return old
-
-    week = await _apply_catalog(db, week)
-    await cache_set(db, CACHE_KEY, week)
-    return week
+    week = await refresh_anilibria_week(db)
+    if week is not None:
+        return week
+    # AniLiberty лёг и сохранённых данных нет — последнее средство:
+    # совсем старая запись лучше пустой страницы
+    return await cache_get(db, CACHE_KEY, stale * 10)
 
 
 def schedule_task_from_item(item: dict) -> dict | None:

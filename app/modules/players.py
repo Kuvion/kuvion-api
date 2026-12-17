@@ -19,13 +19,13 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import CurrentUser, DbDep, OptionalUser
 from app.core.config import get_settings
 from app.core.errors import ApiError
-from app.models.catalog import ExternalId, Season
+from app.models.catalog import ExternalId, Season, Title
 from app.models.players import PlayerSource, TitlePlayer, Translation, WatchProgress
 
 router = APIRouter(tags=["players"])
@@ -616,7 +616,7 @@ class ProgressIn(BaseModel):
     season: int | None = None
     episode: int | None = None
     voice: str | None = None
-    pct: float = 0.0  # 0..1
+    pct: float | None = None   # 0..1; None — позиция неизвестна (iframe-плеер)
 
 
 @router.get("/players/progress/{title_id}")
@@ -628,9 +628,49 @@ async def get_progress(title_id: int, user: CurrentUser, db: DbDep):
             "voice": row.voice, "pct": round(row.position_pct, 3)}
 
 
+async def _prune_watch_history(db, user_id: int) -> None:
+    """Не больше watch_history_max записей — самые старые вытесняем.
+
+    Тай-брейк по title_id: у записей, сделанных в одну секунду
+    (совпадает updated_at), порядок всё равно детерминирован."""
+    keep = get_settings().watch_history_max
+    stale = (await db.execute(
+        select(WatchProgress.title_id)
+        .where(WatchProgress.user_id == user_id)
+        .order_by(desc(WatchProgress.updated_at), desc(WatchProgress.title_id))
+        .offset(keep)
+    )).scalars().all()
+    if stale:
+        await db.execute(delete(WatchProgress).where(
+            WatchProgress.user_id == user_id,
+            WatchProgress.title_id.in_(stale)))
+        await db.commit()
+
+
 @router.put("/players/progress/{title_id}")
 async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: DbDep):
+    """Сохранить позицию просмотра — ряд «Продолжить просмотр» на главной.
+
+    Позицию знает только наш плеер (Anilibria/HLS): страница тайтла шлёт
+    её во время воспроизведения. Внешние iframe-плееры позицию не
+    отдают — страница присылает pct=None: обновляем источник/сезон/серию,
+    а уже сохранённую позицию не затираем.
+
+    Фильм, досмотренный почти до конца (pct ≥ 0.97), из «продолжить»
+    убираем: продолжать нечего. Сериалы/аниме остаются — следующий
+    сезон/повтор продолжаются.
+    """
+    title = await db.get(Title, title_id)
+    if title is None:
+        raise ApiError("not_found", "Тайтл не найден", 404)
+
     row = await db.get(WatchProgress, {"user_id": user.id, "title_id": title_id})
+    if data.pct is not None and title.kind == "film" and data.pct >= 0.97:
+        if row is not None:
+            await db.delete(row)
+            await db.commit()
+        return {"ok": True, "removed": True}
+
     if row is None:
         row = WatchProgress(user_id=user.id, title_id=title_id)
         db.add(row)
@@ -638,6 +678,22 @@ async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: D
     row.season = data.season
     row.episode = data.episode
     row.voice = data.voice
-    row.position_pct = max(0.0, min(1.0, data.pct))
+    if data.pct is None:
+        # iframe: позиция неизвестна — не затираем уже записанную
+        if row.position_pct is None:
+            row.position_pct = 0.0
+    else:
+        row.position_pct = max(0.0, min(1.0, data.pct))
     await db.commit()
+    await _prune_watch_history(db, user.id)
+    return {"ok": True}
+
+
+@router.delete("/players/progress/{title_id}")
+async def delete_progress(title_id: int, user: CurrentUser, db: DbDep):
+    """Убрать тайтл из «Продолжить просмотр» (крестик на карточке)."""
+    row = await db.get(WatchProgress, {"user_id": user.id, "title_id": title_id})
+    if row is not None:
+        await db.delete(row)
+        await db.commit()
     return {"ok": True}

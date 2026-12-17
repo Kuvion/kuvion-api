@@ -75,6 +75,18 @@ async def lifespan(_app: FastAPI):
     except Exception as _ex:  # noqa: BLE001 — прогрев не должен ронять старт
         print(f"[kuvion] прогрев главной пропущен: {_ex}", flush=True)
 
+    # расписание: фоновая задача раз в сутки опрашивает AniLiberty и
+    # сохраняет неделю (schedule_sync_hours). Страница расписания всегда
+    # отвечает из БД мгновенно — первый посетитель после ночного
+    # простоя не ждёт обращения к внешнему API
+    sched_task = None
+    try:
+        from app.services.schedule import schedule_sync_loop
+
+        sched_task = asyncio.create_task(schedule_sync_loop())
+    except Exception as _ex:  # noqa: BLE001 — фон не должен ронять старт
+        print(f"[kuvion] фоновая синхронизация расписания пропущена: {_ex}", flush=True)
+
     # автобэкапы админ-панели (политика daily/weekly — раздел «Бэкапы»)
     backup_task = None
     try:
@@ -85,7 +97,7 @@ async def lifespan(_app: FastAPI):
         print(f"[kuvion] автобэкапы пропущены: {_ex}", flush=True)
 
     yield
-    for task in (tmdb_task, warm_task, backup_task):
+    for task in (tmdb_task, warm_task, sched_task, backup_task):
         if task is not None and not task.done():
             task.cancel()
 
