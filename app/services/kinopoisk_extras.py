@@ -637,16 +637,22 @@ async def kp_similar_items(db: AsyncSession, title: Title) -> list[Title]:
 
 
 async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
-    """Карточка актёра: факты/рост/дата и место рождения (v1 /staff/{id}).
+    """Карточка актёра: факты/рост/дата и место рождения + фильмография
+    (v1 /staff/{id} — ответ уже содержит оба блока).
 
-    Вызывается со страницы актёра, когда персона пришла из Кинопоиска и
-    описания ещё нет. Данные остаются в БД — второй заход бесплатный.
+    Вызывается со страницы актёра, когда персона пришла из Кинопоиска.
+    Данные остаются в БД (extra) — второй заход бесплатный: факты —
+    до появления description, полная фильмография — extra["kp_films"]
+    (список тайтлов с постерами и рейтингами, как на старой версии
+    сайта: «спрашивали Кинопоиск список тайтлов актёра»).
     """
     cfg = get_settings()
     if not cfg.kp_extras_enabled:
         return False
     staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
-    if not staff_id or person.description or person.id in _inflight:
+    need_facts = not person.description
+    need_films = "kp_films" not in (person.extra or {})
+    if not staff_id or (not need_facts and not need_films) or person.id in _inflight:
         return False
 
     from app.services.kinopoisk_search import get_provider
@@ -686,10 +692,71 @@ async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
             extra["birth_place"] = str(places).strip()
     if facts:
         extra["facts"] = facts
+    if need_films and isinstance(raw.get("films"), list):
+        extra["kp_films"] = _normalize_films(raw["films"])
     person.extra = extra
     await db.commit()
-    log.info("[kp-extras] персона staff:%s (%s) дозаполнена", staff_id, person.name_ru)
+    log.info("[kp-extras] персона staff:%s (%s) дозаполнена%s",
+             staff_id, person.name_ru,
+             " (+фильмография %d)" % len(extra.get("kp_films") or [])
+             if "kp_films" in extra else "")
     return True
+
+
+# сколько работ фильмографии храним (у плодовитых актёров счёт идёт
+# на сотни — хватит с запасом; карточки-заглушки рисуются из этого списка)
+_FILMS_MAX = 200
+
+# русские подписи профессий Кинопоиска — подпись под карточкой тайтла
+# в фильмографии, когда роль не известна
+PROFESSION_RU = {
+    "ACTOR": "Актёр", "HIMSELF": "В роли себя", "HERSELF": "В роли себя",
+    "VOICE": "Озвучка", "DIRECTOR": "Режиссёр", "WRITER": "Сценарист",
+    "PRODUCER": "Продюсер", "OPERATOR": "Оператор", "COMPOSER": "Композитор",
+    "PAINTER": "Художник", "DESIGN": "Художник", "EDITOR": "Монтажёр",
+    "TRANSLATOR": "Перевод",
+}
+
+
+def _film_rating(value) -> float | None:
+    """Рейтинг фильма в фильмографии: Кинопоиск отдаёт число/строку/None."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if 0 < v <= 10 else None
+
+
+def _normalize_films(films: list) -> list[dict]:
+    """films из v1/staff/{id} → компактный список для extra["kp_films"].
+
+    Оставляем только съёмочные работы (актёр/камео/озвучка/съёмочная
+    группа — как на Кинопоиске, фильтруем «NONE»), у каждой — постер и
+    рейтинг: карточки на странице актёра не выглядят пустыми, даже если
+    тайтла ещё нет в каталоге."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    for f in films:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("filmId") or "").strip()
+        if not fid.isdigit() or fid in seen:
+            continue
+        name = (f.get("nameRu") or "").strip() or (f.get("nameEn") or "").strip()
+        if not name:
+            continue
+        seen.add(fid)
+        out.append({
+            "kp": fid,
+            "name": name,
+            "orig": (f.get("nameEn") or "").strip() or None,
+            "rating": _film_rating(f.get("rating")),
+            "poster": (f.get("posterUrl") or "").strip() or None,
+            "prof": str(f.get("professionKey") or "").strip().upper() or None,
+        })
+        if len(out) >= _FILMS_MAX:
+            break
+    return out
 
 
 def _fmt_date(value) -> str | None:
@@ -733,11 +800,16 @@ async def title_extras_pending(db: AsyncSession, title: Title) -> bool:
 
 
 async def person_details_pending(person: Person) -> bool:
-    """Нужно ли добирать карточку персоны (без запросов к API)."""
+    """Нужно ли добирать карточку персоны (без запросов к API).
+
+    Фильмография — часть той же карточки: пока extra["kp_films"] нет,
+    страница актёра досборку ждёт/запускает (см. space_person)."""
     cfg = get_settings()
     staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
-    return bool(cfg.kp_extras_enabled and staff_id
-                and not person.description and person.id not in _inflight)
+    return bool(
+        cfg.kp_extras_enabled and staff_id and person.id not in _inflight
+        and (not person.description or "kp_films" not in (person.extra or {}))
+    )
 
 
 def _bg_done(fut: asyncio.Future, what: str) -> None:  # noqa: ANN001 — Task

@@ -13,6 +13,7 @@ Kinobox, заменяет одноимённую строку из title_players
 """
 import re
 import time
+from datetime import datetime, timezone
 from urllib.parse import quote, urljoin, urlparse
 
 import httpx
@@ -27,6 +28,7 @@ from app.core.config import get_settings
 from app.core.errors import ApiError
 from app.models.catalog import ExternalId, Season, Title
 from app.models.players import PlayerSource, TitlePlayer, Translation, WatchProgress
+from app.models.social import WatchHistory
 
 router = APIRouter(tags=["players"])
 
@@ -647,6 +649,33 @@ async def _prune_watch_history(db, user_id: int) -> None:
         await db.commit()
 
 
+async def _touch_history(db, user_id: int, title_id: int) -> None:
+    """«История»: тайтл, который начали смотреть, попадает в последние
+    ~watch_history_max записей пользователя.
+
+    Отдельна от WatchProgress: здесь нет «досмотрел — убрать» (даже
+    полностью просмотренный фильм остаётся в истории), лимит — тем же
+    механизмом вытеснения самых старых. Дата обновляется при каждом
+    новом просмотре — тайтл поднимается наверх страницы «История»."""
+    row = await db.get(WatchHistory, {"user_id": user_id, "title_id": title_id})
+    if row is None:
+        db.add(WatchHistory(user_id=user_id, title_id=title_id))
+    else:
+        row.updated_at = datetime.now(timezone.utc)
+    await db.flush()
+    keep = get_settings().watch_history_max
+    stale = (await db.execute(
+        select(WatchHistory.title_id)
+        .where(WatchHistory.user_id == user_id)
+        .order_by(desc(WatchHistory.updated_at), desc(WatchHistory.title_id))
+        .offset(keep)
+    )).scalars().all()
+    if stale:
+        await db.execute(delete(WatchHistory).where(
+            WatchHistory.user_id == user_id,
+            WatchHistory.title_id.in_(stale)))
+
+
 @router.put("/players/progress/{title_id}")
 async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: DbDep):
     """Сохранить позицию просмотра — ряд «Продолжить просмотр» на главной.
@@ -658,17 +687,21 @@ async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: D
 
     Фильм, досмотренный почти до конца (pct ≥ 0.97), из «продолжить»
     убираем: продолжать нечего. Сериалы/аниме остаются — следующий
-    сезон/повтор продолжаются.
+    сезон/повтор продолжаются. История просмотров (watch_history) при
+    этом фиксируется в любом случае — просмотр состоялся.
     """
     title = await db.get(Title, title_id)
     if title is None:
         raise ApiError("not_found", "Тайтл не найден", 404)
 
+    # «посмотрел хоть сколько-то» — тайтл уходит в историю
+    await _touch_history(db, user.id, title_id)
+
     row = await db.get(WatchProgress, {"user_id": user.id, "title_id": title_id})
     if data.pct is not None and title.kind == "film" and data.pct >= 0.97:
         if row is not None:
             await db.delete(row)
-            await db.commit()
+        await db.commit()
         return {"ok": True, "removed": True}
 
     if row is None:

@@ -36,6 +36,10 @@ def include_modules() -> None:
     # Панель владельца не должна зависеть от устаревшего конфига.
     if "admin" not in names:
         names.append("admin")
+    # История просмотров — базовая функция аккаунта (как mylist): включаем
+    # всегда, даже если .env остался со старым списком MODULES без «history».
+    if "history" not in names:
+        names.append("history")
     for name, module in load_modules(names):
         router = getattr(module, "router", None)
         if router is not None:

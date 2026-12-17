@@ -98,13 +98,16 @@ Interactive-документация: `/api/docs` (Swagger).
 | GET/PUT | `/users/me/settings` | настройки фронта |
 | GET | `/users/me/notifications` | уведомления |
 
-## Мой список, комментарии, подборки, манга, plus
+## Мой список, история, комментарии, подборки, манга, plus
 
 | Метод | Путь | Описание |
 |---|---|---|
 | GET | `/mylist?status=&fav=` | список с фильтрами |
 | GET | `/mylist/summary` | счётчики по статусам |
 | PUT/DELETE | `/mylist/{title_id}` | `{status, score?, episodes?, fav?, added?}` |
+| GET | `/history?limit=` | история просмотров (последние ~30 тайтлов, свежие первыми; карточка + `watchedAt` + `progress`); запись — автоматически при PUT /players/progress |
+| DELETE | `/history/{title_id}` | убрать тайтл из истории (крестик; прогресс «Продолжить просмотр» не трогает) |
+| DELETE | `/history` | очистить историю целиком |
 | GET/POST | `/comments/{kind}/{target_id}` | комментарии (kind: title/manga/collection/person/profile); один уровень вложенности, лайки, жалобы, спойлеры |
 | GET/POST | `/collections` | подборки (публичные/личные) |
 | PATCH/DELETE | `/collections/{id}` | правка |

@@ -319,8 +319,8 @@ class Settings(BaseSettings):
 
     # --- Модули (ядро + расширения) ---
     # admin — панель управления (/admin) для внутренних данных
-    modules: str = ("auth,users,catalog,players,spaces,mylist,comments,"
-                    "collections,manga,plus,admin")
+    modules: str = ("auth,users,catalog,players,spaces,mylist,history,"
+                    "comments,collections,manga,plus,admin")
 
     def __init__(self, **values):
         # файлы ключей перекрывают переменные окружения/.env — один файл

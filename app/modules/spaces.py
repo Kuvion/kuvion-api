@@ -30,7 +30,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import DbDep, OptionalUser
 from app.core.config import get_settings
 from app.core.errors import ApiError
-from app.models.catalog import Franchise, Person, Role, ScheduleSlot, Season, Title
+from app.models.catalog import ExternalId, Franchise, Person, Role, ScheduleSlot, Season, Title
 from app.models.manga import MANGA_KIND_RU, MANGA_STATUS_RU, MangaStatus, MangaTitle
 from app.models.players import WatchProgress
 from app.models.social import STATUS_RU, Collection, ListStatus
@@ -426,6 +426,17 @@ async def space_title(db, user, key: str = "") -> dict:
             raise ApiError("not_found", "В базе нет ни одного тайтла", 404)
         key = str(top.id)
     resolved = await resolve_title(db, key)
+    if resolved is None:
+        # Тайтла нет в БД, но ключ — kp-id («kp:301», ссылка из фильмографии
+        # актёра): создаём из полной карточки Кинопоиска — страница тайтла
+        # открывается по-настоящему, а не «в разработке». Квоту бережёт кэш
+        # kp_film:{id}: один запрос на тайтл, дальше он уже в каталоге.
+        try:
+            from app.services.kinopoisk_search import ensure_title_by_kp
+
+            resolved = await ensure_title_by_kp(db, key)
+        except Exception as ex:  # noqa: BLE001 — внешняя ошибка не рушит 404
+            log.info("[title] тайтл по ключу %s не создан: %s", key, ex)
     if not resolved:
         raise ApiError("not_found", "Тайтл не найден", 404)
 
@@ -680,14 +691,17 @@ async def space_manga(db, user) -> dict:
     return {"now": now, "status": MANGA_STATUS, "statusFull": STATUS_FULL, "titles": titles}
 
 
-async def space_person(db, person_id: int, mode: str = "people") -> dict:
+async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
     p = await db.get(Person, person_id)
     if not p:
         raise ApiError("not_found", "Персона не найдена", 404)
 
     # карточка актёра из Кинопоиска: факты, рост, дата и место рождения
-    # (v1 /staff/{id}) — лениво, один раз, дальше из БД. Как и у тайтлов —
-    # с бюджетом: долгий холодный сбор не держит страницу, досборка фоном
+    # + полная фильмография (v1 /staff/{id}) — лениво, один раз, дальше
+    # из БД. Как и у тайтлов — с бюджетом: долгий холодный сбор не держит
+    # страницу, досборка фоном (filmPending — фронт перезапросит и
+    # дорисует ленту сам)
+    film_pending = False
     try:
         from app.services.kinopoisk_extras import (
             ensure_person_details, ensure_person_details_bg, person_details_pending,
@@ -712,6 +726,9 @@ async def space_person(db, person_id: int, mode: str = "people") -> dict:
                         .where(Person.id == person_id)
                         .execution_options(populate_existing=True)
                     )
+            # не дождались или пусто в БД — досборка ещё в полёте: страница
+            # рисует что есть и перезапрашивает фильмографию сама
+            film_pending = await person_details_pending(p)
     except Exception as ex:  # noqa: BLE001 — страница персоны не должна падать
         log.info("[person] карточка Кинопоиска не получена: %s", ex)
 
@@ -728,19 +745,123 @@ async def space_person(db, person_id: int, mode: str = "people") -> dict:
         if v:
             meta.append(v)
 
-    film, chars, film_titles = [], [], []
+    # ---------- фильмография: полный список с Кинопоиска ----------
+    # extra["kp_films"] — все работы с постерами и рейтингами (как на
+    # старой версии сайта: список тайтлов актёра спрашивали у Кинопоиска).
+    # Совпадения с каталогом получают настоящую карточку (со статусом
+    # «моего списка»); тайтлов, которых в каталоге нет, становятся
+    # карточками-заглушками kp:<id> с постером КП — клик открывает
+    # страницу тайтла, бэкенд создаёт её по требованию.
+    kp_films = (p.extra or {}).get("kp_films") or []
+
+    # внутренние тайтлы по kp-id из фильмографии (жанры/страны/постеры)
+    by_kp: dict[str, Title] = {}
+    if kp_films:
+        kp_ids = [str(f.get("kp")) for f in kp_films if isinstance(f, dict) and f.get("kp")]
+        if kp_ids:
+            rows = await db.execute(
+                select(Title, ExternalId.value)
+                .join(ExternalId, ExternalId.title_id == Title.id)
+                .where(ExternalId.source == "kinopoisk", ExternalId.value.in_(kp_ids))
+                .options(selectinload(Title.genres), selectinload(Title.countries))
+            )
+            by_kp = {value: t for t, value in rows}
+            # фолбэк по slug kp:<id> — как в upsert_search_titles: у части
+            # перенесённых записей внешнего ID нет, но slug канонический
+            missing = [k for k in kp_ids if k not in by_kp]
+            if missing:
+                slug_rows = await db.scalars(
+                    select(Title)
+                    .where(Title.slug.in_([f"kp:{k}" for k in missing]))
+                    .options(selectinload(Title.genres), selectinload(Title.countries))
+                )
+                for t in slug_rows:
+                    by_kp[t.slug.split(":", 1)[-1]] = t
+
+    # роли из БД (имена персонажей) по внутренним тайтлам
+    role_name: dict[int, str] = {}
+    chars: list[dict] = []
     for r in role_rows:
         t = titles_by_id.get(r.title_id)
         if t is None:
             continue
-        if t.id not in [x.id for x in film_titles]:
-            film_titles.append(t)
         if r.is_character:
             chars.append({"name": r.character_name, "from": t.name_ru,
                           "img": r.character_photo})
-            film.append({"id": str(t.id), "role": r.character_name})
         else:
-            film.append({"id": str(t.id), "role": r.character_role})
+            role_name.setdefault(t.id, r.character_role or r.character_name or "")
+
+    status_ids = list(titles_by_id.keys())
+    for t in by_kp.values():
+        if t.id not in status_ids:
+            status_ids.append(t.id)
+    statuses = await _user_statuses(db, user, status_ids)
+
+    titles_reg: dict[str, dict] = {}
+    film_items: list[dict] = []   # {id, role, href, _r, _y} — сортировка по рейтингу
+    seen_titles: set[int] = set()
+
+    def _add_card(t: Title) -> dict:
+        card = space_card(t, statuses.get(t.id))
+        titles_reg[str(t.id)] = card
+        return card
+
+    def _add_film(card_id: str, role: str, rating: float, year: int, name: str) -> None:
+        film_items.append({
+            "id": card_id, "role": role, "href": "/title/?id=" + card_id,
+            "_r": rating, "_y": year, "_n": name,
+        })
+
+    if kp_films:
+        from app.services.kinopoisk_extras import PROFESSION_RU
+        from app.services.images import kp_poster_url
+
+        for f in kp_films:
+            if not isinstance(f, dict):
+                continue
+            kp = str(f.get("kp") or "")
+            t = by_kp.get(kp)
+            if t is not None:
+                if t.id in seen_titles:
+                    continue
+                seen_titles.add(t.id)
+                card = _add_card(t)
+                _add_film(str(t.id), role_name.get(t.id) or PROFESSION_RU.get(f.get("prof") or "", "Актёр"),
+                          float(card.get("rating") or 0), t.year or 0, t.name_ru or "")
+            else:
+                card_id = "kp:" + kp
+                rating = float(f.get("rating") or 0)
+                titles_reg[card_id] = {
+                    "id": card_id,
+                    "title": f.get("name") or "Без названия",
+                    "alt": f.get("orig"),
+                    "year": "", "type": "", "kind": "film",
+                    "genres": [], "country": [],
+                    "rating": rating,
+                    "poster": f.get("poster") or kp_poster_url(kp),
+                    "wide": None, "wideList": [], "shots": [],
+                    "isNew": False, "ongoing": False, "pop": 0,
+                    "added": None, "desc": None,
+                    "kpOnly": True,
+                }
+                _add_film(card_id, PROFESSION_RU.get(f.get("prof") or "", "Актёр"),
+                          rating, 0, f.get("name") or "")
+
+    # роли из БД, не покрытые фильмографией Кинопоиска (аниме-сезоны без
+    # kp-моста и т.п.) — как раньше, лентой ролей
+    for r in role_rows:
+        t = titles_by_id.get(r.title_id)
+        if t is None or t.id in seen_titles:
+            continue
+        seen_titles.add(t.id)
+        card = _add_card(t)
+        _add_film(str(t.id),
+                  r.character_role if not r.is_character else r.character_name,
+                  float(card.get("rating") or 0), t.year or 0, t.name_ru or "")
+
+    # сильные работы сверху: рейтинг → год → название (без рейтинга — в конец)
+    film_items.sort(key=lambda e: (-(e["_r"] or 0), -(e["_y"] or 0), e["_n"]))
+    film = [{"id": e["id"], "role": e["role"], "href": e["href"]} for e in film_items]
 
     person_data = {
         "name": p.name_ru, "orig": p.name_orig, "photo": p.photo_url,
@@ -755,8 +876,10 @@ async def space_person(db, person_id: int, mode: str = "people") -> dict:
     }
     return {
         "status": STATUS,
-        "titles": _cards_dict(film_titles),
+        "titles": titles_reg,
         "persons": {"seiyuu" if is_seiyuu else "people": person_data},
+        # досборка фильмографии ещё идёт (Кинопоиск): фронт перезапросит
+        "filmPending": film_pending,
     }
 
 
@@ -1020,7 +1143,7 @@ async def get_space(space: str, db: DbDep, user: OptionalUser,
     if space == "person":
         if not id or not id.isdigit():
             raise ApiError("bad_query", "Нужен параметр id (person_id)", 422)
-        return await space_person(db, int(id), mode)
+        return await space_person(db, user, int(id), mode)
     if space == "colls":
         return await space_colls(db, user)
     if space == "mylist":

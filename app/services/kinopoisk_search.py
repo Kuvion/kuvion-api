@@ -426,6 +426,58 @@ async def upsert_search_titles(
     return titles, created, new_cards
 
 
+# ---------- тайтл по kp-id по требованию (фильмография актёров) ----------
+
+async def ensure_title_by_kp(db: AsyncSession, key: str) -> Title | None:
+    """Тайтл по kp-ключу («kp:301» или голый ID), при отсутствии в БД —
+    создаётся из полной карточки Кинопоиска.
+
+    Открывает страницу тайтла с любой ссылки из фильмографии актёра:
+    /title/?id=kp:301 → space_title → resolve_title (нет в БД) → сюда.
+    Карточка v2.2 films/{id} кэшируется (kp_film:301), тайтл пишется в
+    каталог (upsert, как результаты поиска) — страница получает постер,
+    описание, плееры по kp-id. Второй заход — уже обычный тайтл каталога.
+    """
+    from app.services.identity import parse_slug
+
+    k = (key or "").strip()
+    parsed = parse_slug(k)
+    kp = ""
+    if parsed["source"] == "kinopoisk":
+        kp = str(parsed["value"] or "").strip()
+    elif k.isdigit():
+        kp = k
+    if not kp.isdigit():
+        return None
+
+    provider = get_provider()
+    if provider is None:
+        return None
+    card = await _film_by_id_cached(db, provider, kp)
+    if not card:
+        return None
+    try:
+        titles, _created, _new = await upsert_search_titles(db, [card])
+    except Exception as ex:  # noqa: BLE001 — запись не удалась: страница честно 404
+        log.warning("[kp-search] тайтл kp:%s не записан в БД: %s", kp, ex)
+        return None
+    if not titles:
+        return None
+    title = titles[0]
+    # полная карточка уже в руках: сериал без end_year — выходит
+    # (upsert создаёт с release_status="done" под фоновый добор, которого
+    # здесь не будет — статус уточняем сразу)
+    if card.get("is_serial") and not card.get("end_year") and title.release_status == "done":
+        try:
+            title.release_status = "ongoing"
+            await db.commit()
+        except Exception:  # noqa: BLE001
+            await db.rollback()
+    log.info("[kp-search] тайтл kp:%s «%s» открыт по требованию (из ссылки)",
+             kp, title.name_ru)
+    return title
+
+
 # ---------- фоновая дозаправка полными карточками ----------
 
 def schedule_enrich(cards: list[dict]) -> None:

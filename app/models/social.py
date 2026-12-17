@@ -35,6 +35,26 @@ class ListStatus(Base):
     )
 
 
+class WatchHistory(Base):
+    """«История»: последние просмотренные тайтлы пользователя.
+
+    Отдельна от WatchProgress («Продолжить просмотр»): досмотренный
+    фильм из «продолжить» уходит (продолжать нечего), но в истории
+    остаётся. Запись создаётся, когда пользователь начал смотреть
+    (PUT /players/progress/{id} — даже внешний iframe-плеер), и
+    обновляется при каждом новом просмотре. Лимит — watch_history_max
+    (~30 тайтлов): при переполнении самые старые вытесняются. Убрать
+    вручную — крестик на карточке страницы «История» (DELETE /history).
+    """
+    __tablename__ = "watch_history"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    title_id: Mapped[int] = mapped_column(ForeignKey("titles.id", ondelete="CASCADE"), primary_key=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class Comment(Base):
     """Комментарии: к тайтлам, манге, подборкам, персонам и профилям.
 

@@ -8,5 +8,6 @@ from app.models.catalog import (  # noqa: F401
 from app.models.players import PlayerSource, TitlePlayer, Translation, WatchProgress  # noqa: F401
 from app.models.social import (  # noqa: F401
     Collection, CollectionItem, Comment, CommentLike, CommentReport, ListStatus,
+    WatchHistory,
 )
 from app.models.manga import MangaChapter, MangaStatus, MangaTitle  # noqa: F401

@@ -15,6 +15,7 @@ MODULE_REGISTRY: dict[str, str] = {
     "players": "app.modules.players",
     "spaces": "app.modules.spaces",
     "mylist": "app.modules.mylist",
+    "history": "app.modules.history",
     "comments": "app.modules.comments",
     "collections": "app.modules.collections",
     "manga": "app.modules.manga",
