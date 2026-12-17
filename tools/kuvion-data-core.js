@@ -1,8 +1,27 @@
-/* Kuvion — слой данных v3.2: ТОЛЬКО боевой API KuvionData.
+/* Kuvion — слой данных v3.4: ТОЛЬКО боевой API KuvionData.
    Демо-данных на сайте больше нет (решение владельца): все данные
    приходят с бэкенда kuvion-api — пространства /api/v1/spaces/*,
    каталог /api/v1/titles, поиск /api/v1/search, комментарии
    /api/v1/comments/*, уведомления /api/v1/users/me/notifications.
+
+   v3.4 (живая досборка холодного тайтла):
+   • api.title(id, fresh=true) тянет пространство МИМО SWR-кэша —
+     страница тайтла так дорисовывает секции (кадры/хронология/
+     похожее/актёры) пока бэкенд собирает их с Кинопоиска (флаг
+     extrasPending в ответе); успех всё равно ложится в кэш.
+
+   v3.3 (скорость страницы тайтла):
+   • адрес API: последний рабочий туннель помнится 5 минут в
+     localStorage — страница сразу ходит в API, api-url.json
+     сверяется фоном (круг через CDN GitHub Pages больше не
+     добавляется к каждой загрузке);
+   • SWR-кэш ответов /spaces/title и /spaces/colls на вкладку
+     (sessionStorage): перезагрузка и повторное открытие тайтла
+     рисуются мгновенно, свежие данные догоняют фоном;
+   • предзагрузка: наведение на карточку тянет /spaces/title?id=…
+     заранее — клик открывает страницу тайтла без «скелетонов»;
+   • mylistSave точечно патчит закэшированный ответ (статус не
+     откатывается перезагрузкой в пределах TTL).
 
    v3.2: api-url.json всегда читается свежим (уникальный query — мимо
    кэша браузера и CDN GitHub Pages, который держал файл до ~10 минут:
@@ -35,9 +54,38 @@ var DEFAULT_API='http://127.0.0.1:8000';
 var basePromise=null;
 var baseSource='';   /* manual | file | default — откуда взят текущий адрес */
 
+/* последний рабочий адрес туннеля: api-url.json лежит за CDN GitHub
+   Pages (Fastly, до ~10 минут) — его чтение добавляло круг к КАЖДОЙ
+   загрузке страницы. Теперь адрес помним 5 минут (BASE_TTL): идём
+   в API сразу, а api-url.json сверяем фоном — туннель сменился,
+   следующий заход уже на свежий адрес; умерший адрес лечит
+   самолечение withBaseRetry (GET повторяется после перечитывания) */
+var BASE_CACHE_KEY='kuvion_api_url_cached';
+var BASE_TTL=5*60*1000;
+
 function storedBase(){
   try{var v=localStorage.getItem('kuvion_api_url');return (v||'').trim()||null}
   catch(e){return null}
+}
+function readBaseCache(){
+  try{
+    var j=JSON.parse(localStorage.getItem(BASE_CACHE_KEY)||'null');
+    return (j&&typeof j.url==='string'&&j.url)?j:null;
+  }catch(e){return null}
+}
+function writeBaseCache(b){
+  b=normalizeBase(b);
+  /* дефолт 127.0.0.1 — не «настоящий» туннель, в кэш не кладём */
+  if(b!==DEFAULT_API){try{localStorage.setItem(BASE_CACHE_KEY,JSON.stringify({url:b,ts:Date.now()}))}catch(e){}}
+  return b;
+}
+function refreshBaseQuiet(){
+  /* фоновая сверка api-url.json: обновляет ТОЛЬКО кэш для следующей
+     загрузки — текущий basePromise не трогаем (запросы этой страницы
+     продолжают идти на прежний адрес; если он умер — их подхватит
+     самолечение withBaseRetry через refreshBase) */
+  return fetchApiUrl().then(function(b){writeBaseCache(b);return b;})
+    .catch(function(){return null});
 }
 function fetchApiUrl(){
   /* Уникальный query — мимо кэша браузера И CDN GitHub Pages (Fastly
@@ -60,7 +108,14 @@ function findBase(){
     basePromise=Promise.resolve(stored);
   }else{
     baseSource='file';
-    basePromise=fetchApiUrl();
+    var cached=readBaseCache();
+    if(cached&&Date.now()-cached.ts<BASE_TTL){
+      /* свежий сохранённый адрес: сразу идём в API, файл сверяем фоном */
+      basePromise=Promise.resolve(normalizeBase(cached.url));
+      refreshBaseQuiet();
+    }else{
+      basePromise=fetchApiUrl().then(writeBaseCache);
+    }
   }
   return basePromise.then(function(b){
     b=normalizeBase(b);
@@ -71,9 +126,8 @@ function findBase(){
 function refreshBase(){
   /* Перечитать api-url.json: туннель сменил адрес, старый умер. */
   baseSource='file';
-  basePromise=fetchApiUrl();
+  basePromise=fetchApiUrl().then(writeBaseCache);
   return basePromise.then(function(b){
-    b=normalizeBase(b);
     if(baseSource==='file'&&b===DEFAULT_API)baseSource='default';
     return b;
   });
@@ -168,9 +222,84 @@ function callApi(path,opts){
       });
   },opts.method);
 }
-function loadSpace(space,params){
+/* ---------- SWR-кэш пространств (sessionStorage) ----------
+   Страница тайтла открывается по /spaces/title?id=… — это два круга
+   через туннель (api-url.json + сам запрос), и на каждый заход они
+   повторялись: «скелетоны» висели заметно, перезагрузка — та же
+   пауза. Теперь ответы title/colls кэшируются на ВКЛАДКУ (живут
+   дольше страницы): повторное открытие и перезагрузка рисуются
+   мгновенно из кэша, а свежие данные догоняют фоном и обновляют кэш
+   (следующая загрузка — уже с ними). Мой список обновляет кэш на
+   лету (mylistSave патчит сохранённый ответ). TTL короткий, чтобы
+   статусы «моего списка» не задерживались больше пары минут. */
+var SPACE_TTL={title:120000,colls:300000};   /* ms: 2 мин — тайтл, 5 мин — подборки */
+var SPACE_CACHE_PREFIX='kuvion_spc_';
+var SPACE_CACHE_MAX=6;   /* записей в кэше вкладки — не даём распухать */
+
+function spaceCacheKey(space,params){
+  if(!SPACE_TTL[space])return null;
+  var id=params&&params.id!=null?String(params.id):'';
+  /* гость и вошедший получают разные ответы (статусы/прогресс),
+     сессия тоже меняет выдачу — различаем ключи грубо: guest|user */
+  return SPACE_CACHE_PREFIX+space+'_'+(authToken()?'u':'g')+'_'+id;
+}
+function spaceCacheRead(key,ttl){
+  try{
+    var j=JSON.parse(sessionStorage.getItem(key)||'null');
+    if(!j||!j.ts||Date.now()-j.ts>ttl)return null;
+    /* отдаём копию: страница мутирует данные (COLL_SEED.unshift и т.п.),
+       кэш остаётся нетронутым — как у демо-снимка deepClone */
+    return (typeof structuredClone==='function')?structuredClone(j.d):JSON.parse(JSON.stringify(j.d));
+  }catch(e){return null}
+}
+function spaceCacheWrite(key,data){
+  try{
+    sessionStorage.setItem(key,JSON.stringify({ts:Date.now(),d:data}));
+    /* LRU: старые записи вкладки подрезаем */
+    var seen=[];
+    for(var i=0;i<sessionStorage.length;i++){
+      var k=sessionStorage.key(i);
+      if(k&&k.indexOf(SPACE_CACHE_PREFIX)===0){
+        var ts=0;
+        try{ts=JSON.parse(sessionStorage.getItem(k)||'{}').ts||0}catch(e){}
+        seen.push({k:k,ts:ts});
+      }
+    }
+    seen.sort(function(a,b){return b.ts-a.ts});
+    for(var n=SPACE_CACHE_MAX;n<seen.length;n++)
+      try{sessionStorage.removeItem(seen[n].k)}catch(e){}
+  }catch(e){}
+}
+function spaceCachePatch(space,id,mut){
+  /* точечно изменить закэшированный ответ (без смены ts — свежесть
+     не продлеваем, патч лишь отражает уже случившееся действие) */
+  if(!SPACE_TTL[space])return;
+  var key=SPACE_CACHE_PREFIX+space+'_'+(authToken()?'u':'g')+'_'+String(id==null?'':id);
+  try{
+    var j=JSON.parse(sessionStorage.getItem(key)||'null');
+    if(!j||!j.d)return;
+    mut(j.d);
+    sessionStorage.setItem(key,JSON.stringify(j));
+  }catch(e){}
+}
+function loadSpace(space,params,fresh){
+  var ttl=SPACE_TTL[space];
+  var key=spaceCacheKey(space,params);
+  if(ttl&&key&&!fresh){
+    var hit=spaceCacheRead(key,ttl);
+    if(hit){
+      live=true;
+      /* SWR: рисуем из кэша, свежие данные догоняют фоном и
+         обновляют кэш для следующей загрузки */
+      call(space,params).then(function(data){
+        if(data)spaceCacheWrite(key,data);
+      },function(){});
+      return Promise.resolve(hit);
+    }
+  }
   return call(space,params).then(function(data){
     live=true;
+    if(ttl&&key)spaceCacheWrite(key,data);
     return data;
   },function(e){
     console.warn('[kuvion-data] «'+space+'»: бэкенд недоступен ('+e.message+') — данных нет');
@@ -178,11 +307,29 @@ function loadSpace(space,params){
   });
 }
 
+/* ---------- предзагрузка страницы тайтла ----------
+   Наведение на карточку заранее тянет /spaces/title?id=… — ответ
+   ложится в кэш вкладки, и клик открывает страницу мгновенно,
+   без «скелетонов». Один тайтл — один предзагруз на страницу;
+   ошибку можно попробовать снова */
+var prefetched={};
+function prefetchTitle(id){
+  if(id==null||String(id)==='')return;
+  id=String(id);
+  if(prefetched[id])return;
+  prefetched[id]=1;
+  api.title(id).catch(function(){delete prefetched[id]});
+}
+document.addEventListener('mouseover',function(e){
+  var el=e.target&&e.target.closest?e.target.closest('.poster-card,.cw-card,.hero-slide'):null;
+  if(el&&el.dataset&&el.dataset.id)prefetchTitle(el.dataset.id);
+},{passive:true});
+
 /* ---------- api: методы страниц (контракт = пространство демо-базы) ---------- */
 var api={
   home:function(){return loadSpace('home')},
   catalog:function(limit){return loadSpace('catalog',limit?{limit:limit}:{})},
-  title:function(id){return loadSpace('title',{id:id||urlParam('id')||''})},
+  title:function(id,fresh){return loadSpace('title',{id:id||urlParam('id')||''},!!fresh)},
   manga:function(){return loadSpace('manga')},
   mylist:function(){return loadSpace('mylist')},
   collections:function(){return loadSpace('collections')},
@@ -232,12 +379,28 @@ var api={
      mylistSave(id, patch): PUT /api/v1/mylist/{id} с точечными полями —
      {status:'watching'|''}, {fav:true|false}, {score:1..10|null}.
      Обновляем UI оптимистично (страницы меняют состояние до вызова),
-     а здесь только шлём на бэкенд; ошибка — тихо + подсказка про вход. */
+     а здесь только шлём на бэкенд; ошибка — тихо + подсказка про вход.
+     Заодно патчим SWR-кэш страницы тайтла: перезагрузка в течение
+     TTL не откатывает только что выбранный статус/оценку */
   mylistSave:function(titleId,patch){
     if(titleId==null)return Promise.resolve(null);
     return callApi('/api/v1/mylist/'+encodeURIComponent(String(titleId)),{
       method:'PUT',body:patch||{}
-    }).catch(function(e){
+    }).then(function(r){
+      patchSpaceCache('title',String(titleId),function(d){
+        if(!d||!d.tp||String(d.tp.id)!==String(titleId))return;
+        if(patch&&('status' in patch)){
+          if(patch.status)d.tp.status=patch.status;else delete d.tp.status;
+          if(d.titles&&d.titles[titleId]){
+            if(patch.status)d.titles[titleId].status=patch.status;
+            else delete d.titles[titleId].status;
+          }
+        }
+        if(patch&&('fav' in patch))d.tp.fav=!!patch.fav;
+        if(patch&&('score' in patch))d.tp.score=patch.score||null;
+      });
+      return r;
+    },function(e){
       console.warn('[kuvion-data] mylist не сохранён:',e&&e.message);
       if(e&&e.status===401)mylistToast('Войдите, чтобы сохранять «Мой список»');
     });
@@ -423,16 +586,18 @@ return {
   start:start,
   loadAssets:loadAssets,
   setApiUrl:setApiUrl,
+  prefetchTitle:prefetchTitle,
   /* baseUrl() — Promise с адресом API (цепочка та же: localStorage →
-     api-url.json → 127.0.0.1:8000). Им пользуются kuvion-search.js
-     и другие общие скрипты, которым нужен прямой доступ к API. */
+     api-url.json (+кэш последнего адреса) → 127.0.0.1:8000). Им
+     пользуются kuvion-search.js и другие общие скрипты, которым
+     нужен прямой доступ к API. */
   baseUrl:findBase,
   /* request(path, opts) — общий HTTP-вызов к API с тем же адресом и
      токеном авторизации: GET /api/v1/search, POST и т.д. Ошибки
      бэкенда прилетают как Error с понятным message. */
   request:callApi,
   get mode(){return live?'live':'demo'},
-  version:'3.2 · только бэкенд (демо-данных больше нет)',
+  version:'3.4 · только бэкенд + SWR-кэш, предзагрузка и досборка тайтла',
   _db:{}
 };
 })();

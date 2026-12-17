@@ -27,6 +27,7 @@
 """
 import asyncio
 import logging
+import re
 from datetime import datetime, timezone
 
 from sqlalchemy import func, or_, select
@@ -73,6 +74,73 @@ def title_kp_id(title: Title) -> str | None:
     if slug.startswith("kp:"):
         return slug.split(":", 1)[1]
     return None
+
+
+# ---------- лёгкие превью кадров (анти-тормоза ленты «Кадры») ----------
+# CDN Кинопоиска (avatars.mds.yandex.net и его сервисные хосты
+# *.svc.cdn.yandex.net) умеет менять размер картинки прямо в URL:
+# хвост /orig — полная картинка (2–3 Мп, ~500 КБ), /300x300 — лёгкое
+# превью (~10 КБ), /800x800 — среднее. Кадры приходят из API с
+# previewUrl, который нередко совпадает с оригиналом (/orig) — лента
+# «Кадры» декодировала мегапиксельные картинки при прокрутке и страница
+# тормозила. Превью кладём в titles.stills (лента, всплывающие панели),
+# полную версию — в extra["stills_full"] (лайтбокс по клику).
+_KP_IMG_PREFIX = "/get-kinopoisk-image/"
+_KNOWN_SIZE_RE = re.compile(r"(?:orig|\d+x\d+)")
+
+
+def still_preview_url(url: str) -> str:
+    """URL лёгкого превью кадра: хвост /orig → /300x300 (CDN понимает
+    только фиксированные пресеты: 200x200/300x300/800x800/1000x1000)."""
+    u = str(url or "").strip()
+    if _KP_IMG_PREFIX in u and u.endswith("/orig"):
+        return u[: -len("/orig")] + "/300x300"
+    return u
+
+
+def still_image_key(url: str) -> str:
+    """Ключ картинки без хоста и хвоста-размера.
+
+    Один и тот же кадр отдаётся с разных хостов CDN (avatars.mds… и
+    сервисные *.svc.cdn…) — дедуп по полной строке URL оставлял в ленте
+    дубли одной картинки (кадр с тем же uuid, но с другого хоста)."""
+    u = str(url or "").strip()
+    i = u.find(_KP_IMG_PREFIX)
+    if i < 0:
+        return u
+    tail = u[i + len(_KP_IMG_PREFIX):].rstrip("/")
+    parts = tail.rsplit("/", 1)
+    if len(parts) == 2 and _KNOWN_SIZE_RE.fullmatch(parts[1]):
+        return parts[0]
+    return tail
+
+
+def still_preview_list(urls) -> list[str]:
+    """Список URL превью без дублей (по ключу картинки), порядок сохранён."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in urls or []:
+        p = still_preview_url(u)
+        k = still_image_key(p)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(p)
+    return out
+
+
+def still_full_list(urls) -> list[str]:
+    """Полные версии кадров — той же чистки от дублей (для лайтбокса)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for u in urls or []:
+        u = str(u or "").strip()
+        if not u:
+            continue
+        k = still_image_key(u)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(u)
+    return out
 
 
 def _marker_ok(state: dict, part: str) -> bool:
@@ -154,13 +222,16 @@ async def _fetch_stills(provider, kp: str) -> tuple[list[str], list[str]]:
             if isinstance(it, dict):
                 full = (it.get("imageUrl") or it.get("previewUrl") or "").strip()
                 thumb = (it.get("previewUrl") or full).strip()
-                if full and full not in fulls:
+                if full:
                     fulls.append(full)
-                    thumbs.append(thumb or full)
-            if len(fulls) >= cfg.kp_extras_stills_max:
-                break
+                    # превью нормализуем сразу: previewUrl бывает полным
+                    # оригиналом (/orig) — ленте нужны лёгкие ~300px
+                    thumbs.append(still_preview_url(thumb))
         if fulls:
             break  # первый непустой тип — хватит, квоту бережём
+    # дедуп по ключу картинки: CDN отдаёт один кадр с разных хостов
+    fulls = still_full_list(fulls)[:cfg.kp_extras_stills_max]
+    thumbs = still_preview_list(thumbs)[:cfg.kp_extras_stills_max]
     if not fulls:
         log.warning("[kp-extras] кадры kp:%s пусты во всех типах (%s) — "
                     "если так у всех тайтлов, включите метод «Изображения» "

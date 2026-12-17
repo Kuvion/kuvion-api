@@ -445,9 +445,11 @@ async def space_title(db, user, key: str = "") -> dict:
     #
     # Бюджет kp_extras_page_budget: холодный сбор (таймауты зеркал КП)
     # не должен держать открытие страницы. Ждём сбор бюджет секунд; не
-    # успели — отдаём что есть, досборка продолжается фоном со своей
-    # сессией, следующее открытие уже с полными данными. 0 — прежнее
-    # поведение (ждать до конца).
+    # успели — отдаём что есть (hero/факты уже готовы), досборка
+    # продолжается фоном со своей сессией, а странице уходит
+    # extrasPending=true — фронт перезапрашивает пространство и
+    # дорисовывает секции на лету. 0 — прежнее поведение (ждать до конца).
+    extras_pending = False
     try:
         from app.services.kinopoisk_extras import (
             ensure_title_extras, ensure_title_extras_bg, title_extras_pending,
@@ -464,6 +466,10 @@ async def space_title(db, user, key: str = "") -> dict:
                     # успели в бюджет — данные уже в БД: перечитываем тайтл
                     # (stills/extra/роли обновились мимо нашего объекта)
                     t = await _load_title(fresh=True)
+                else:
+                    # досборка ещё крутится в фоне: отдаём страницу сразу,
+                    # кадры/хронологию/похожее/актёров фронт доберёт сам
+                    extras_pending = True
     except Exception as ex:  # noqa: BLE001 — страница тайтла не должна падать
         log.info("[title] обогащение Кинопоиска не удалось: %s", ex)
 
@@ -506,14 +512,22 @@ async def space_title(db, user, key: str = "") -> dict:
     except Exception as ex:  # noqa: BLE001
         log.info("[title] похожее Кинопоиска не собрано: %s", ex)
     if not similar:
-        similar = list(await db.scalars(
-            select(Title)
-            .options(selectinload(Title.genres), selectinload(Title.countries))
-            .where(Title.kind == t.kind, Title.id != t.id,
-                   or_(Title.vote_count > 0, Title.rating.is_not(None)))
-            .order_by(func.coalesce(Title.rating, 0).desc(),
-                      func.coalesce(Title.vote_count, 0).desc(), Title.id).limit(7)
-        ))
+        if extras_pending:
+            # похожее ещё собирается (Кинопоиск): внутренний фолбэк
+            # «топ тайтлов того же типа» одинаков для ВСЕХ тайтлов —
+            # на холодной странице он выглядел как «похожие не те»
+            # (одни и те же на любом тайтле). Пока идёт сбор — список
+            # пуст, фронт дождётся настоящего ответа (extrasPending)
+            similar = []
+        else:
+            similar = list(await db.scalars(
+                select(Title)
+                .options(selectinload(Title.genres), selectinload(Title.countries))
+                .where(Title.kind == t.kind, Title.id != t.id,
+                       or_(Title.vote_count > 0, Title.rating.is_not(None)))
+                .order_by(func.coalesce(Title.rating, 0).desc(),
+                          func.coalesce(Title.vote_count, 0).desc(), Title.id).limit(7)
+            ))
     related_ids = {x.id for x in related}
     related.extend(x for x in similar if x.id not in related_ids)
 
@@ -568,11 +582,23 @@ async def space_title(db, user, key: str = "") -> dict:
                     "voice": p.voice, "pct": round(p.position_pct, 3)}
 
     tp = space_card(t, status)
+    # кадры: в БД могла остаться старая запись с полными картинками
+    # (/orig) — нормализуем при отдаче: лента получает лёгкие превью
+    # (~300px), лайтбокс — полные версии. Раньше не собранный вовремя
+    # stills_full отдавал «оригиналы» прямо в ленту — страница
+    # тормозила на декодировании мегапиксельных кадров
+    try:
+        from app.services.kinopoisk_extras import still_full_list, still_preview_list
+        stills_light = still_preview_list(t.stills or [])
+        stills_full = still_full_list((t.extra or {}).get("stills_full") or (t.stills or []))
+    except Exception:  # noqa: BLE001 — нормализация не должна ронять страницу
+        stills_light = list(t.stills or [])
+        stills_full = list((t.extra or {}).get("stills_full") or [])
     tp.update({
-        "stills": t.stills or [],
+        "stills": stills_light,
         # полные кадры (для лайтбокса): в stills лежат лёгкие превью,
         # а полные ссылки хранятся рядом в extra["stills_full"]
-        "stillsFull": ((t.extra or {}).get("stills_full") or []),
+        "stillsFull": stills_full,
         "trailer": t.trailer_url,
         "age": t.age_rating,
         "duration": t.duration_min,
@@ -596,14 +622,18 @@ async def space_title(db, user, key: str = "") -> dict:
         # тайтла раньше не находило TITLES[TP.id] и молча не открывалось
         "titles": _cards_dict([t, *related], statuses),
         "tp": tp,
-        "stills": t.stills or [],
-        "stillsFull": tp["stillsFull"],
+        "stills": stills_light,
+        "stillsFull": stills_full,
         "chars": chars,
         "castPeople": cast,
         "chronology": chronology,
         "seasons": seasons,
         "similar": [space_card(x, statuses.get(x.id)) for x in similar],
         "popular": [space_card(x) for x in popular],
+        # идёт ли фоновая досборка (Кинопоиск): страница тайтла по флагу
+        # показывает скелетоны секций и дорисовывает их повторным
+        # запросом — как «динамически подгружается» в старой версии
+        "extrasPending": extras_pending,
     }
 
 

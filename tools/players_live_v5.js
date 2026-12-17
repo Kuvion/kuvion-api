@@ -421,10 +421,10 @@
     var src=srcMeta(VW.src);
     var notice=$('#plNotice');
     if(!cap.eps){
+      /* без карты серий подсказка не нужна: полосы просто нет,
+         навигация остаётся в панели самого источника */
       $('#plEpsWrap').classList.add('hidden');
-      notice.classList.remove('hidden');
-      $('#plNoticeText').innerHTML='У источника <b>'+((src||{}).name)+'</b> нет карты серий — '
-        +'плеер запустит доступный поток.';
+      notice.classList.add('hidden');
       return;
     }
     if(!cap.voice){
@@ -485,9 +485,10 @@
     if(liveHasEps){
       $('#plNotice').classList.add('hidden');
     }else{
+      /* источника без карты серий подсказка не нужна: блок скрыт,
+         полоса серий тоже — всё остаётся в панели самого плеера */
       $('#plEpsWrap').classList.add('hidden');
-      $('#plNotice').classList.remove('hidden');
-      $('#plNoticeText').innerHTML='У источника <b>'+src.name+'</b> нет карты серий — плеер запустит доступный поток.';
+      $('#plNotice').classList.add('hidden');
     }
     if(KB_DIRECT[src.id]){
       /* v9: источник получен браузером напрямую из агрегатора — URL уже
