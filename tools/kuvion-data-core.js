@@ -209,7 +209,8 @@ function callApi(path,opts){
     var tok=authToken();
     if(tok)headers.Authorization='Bearer '+tok;
     return fetch(base+path,{method:opts.method||'GET',headers:headers,
-      body:opts.body?JSON.stringify(opts.body):undefined})
+      body:opts.body?JSON.stringify(opts.body):undefined,
+      keepalive:!!opts.keepalive})
       .then(function(r){
         return r.json().catch(function(){return null}).then(function(j){
           if(!r.ok){
@@ -375,6 +376,30 @@ var api={
      доступны без входа, прогресс просмотра — отдельно */
   players:function(id){return callApi('/api/v1/titles/'+encodeURIComponent(id)+'/players')},
   resolve:function(data){return callApi('/api/v1/players/resolve',{method:'POST',body:data||{}})},
+  /* ---------- прогресс просмотра («Продолжить просмотр» на главной) ----------
+     Страница тайтла шлёт позицию во время воспроизведения (не чаще
+     раза в 15 с + на паузе и при уходе со страницы), DELETE — крестик
+     на карточке «Продолжить». Гостям запросы не шлём вовсе: история
+     хранится только в аккаунте. pct=null — позиция неизвестна (внешний
+     iframe-плеер): бэкенд обновит источник/сезон/серию, не затирая
+     уже сохранённую позицию. keepalive — для отправки при закрытии
+     вкладки (pagehide). */
+  progressSave:function(titleId,data,keepalive){
+    if(!authToken())return Promise.resolve(null);
+    return callApi('/api/v1/players/progress/'+encodeURIComponent(String(titleId)),{
+      method:'PUT',body:data||{},keepalive:!!keepalive
+    }).catch(function(e){
+      console.warn('[kuvion-data] прогресс не сохранён:',e&&e.message);
+    });
+  },
+  progressDelete:function(titleId){
+    if(!authToken())return Promise.resolve(null);
+    return callApi('/api/v1/players/progress/'+encodeURIComponent(String(titleId)),{
+      method:'DELETE'
+    }).catch(function(e){
+      console.warn('[kuvion-data] прогресс не удалён:',e&&e.message);
+    });
+  },
   /* ---------- «Мой список»: сохранение отметок с любой страницы ----------
      mylistSave(id, patch): PUT /api/v1/mylist/{id} с точечными полями —
      {status:'watching'|''}, {fav:true|false}, {score:1..10|null}.

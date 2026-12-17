@@ -94,6 +94,35 @@
   var VOL_KEY='kuvion_vol_v1';
   var pvFillDemo=pvFill;   /* базовое заполнение превью (перед wideList) */
 
+  /* ---------- прогресс просмотра («Продолжить просмотр» на главной) ----------
+     Пока пользователь смотрит, шлём позицию на бэкенд: не чаще раза
+     в 15 с (timeupdate), принудительно — на паузе, в конце серии и при
+     уходе со страницы (pagehide, keepalive). Трейлер не считаем.
+     Внешние iframe-плееры позицию не отдают — для них pct=null:
+     бэкенд обновит источник/сезон/серию, не затирая уже сохранённую
+     позицию (запись создаётся, если её ещё не было — «хоть сколько-то
+     посмотрел» считается). Гостям progressSave не шлёт ничего сам. */
+  var PROG_T=0;
+  function liveProgressSend(pct,force,keepalive){
+    if(PL.trailer||!TP.id)return;
+    var now=Date.now();
+    if(!force&&now-PROG_T<15000)return;   /* не чаще раза в 15 с */
+    PROG_T=now;
+    KuvionData.api.progressSave(TP.id,{
+      source:VW.src||null,
+      season:VW.season||null,
+      episode:VW.ep||null,
+      voice:VW.voice||null,
+      pct:(typeof pct==='number'&&isFinite(pct))?Math.max(0,Math.min(1,pct)):null
+    },!!keepalive);
+  }
+  /* уход со страницы/скрытие вкладки: успеть отправить последнюю позицию */
+  addEventListener('pagehide',function(){
+    if(PL.trailer||!TP.id)return;
+    if(LIVE_VID&&PL.dur>0)liveProgressSend(PL.t/PL.dur,true,true);
+    else if(stage.classList.contains('is-live-embed'))liveProgressSend(null,true,true);
+  });
+
   /* ---------- Kinobox: зеркала агрегатора и браузерный фолбэк ----------
      Сервер собирает список плееров агрегатора со своей сети; если она
      заблокирована (fbphdplay.top недоступен из РФ без VPN), зеркала
@@ -292,6 +321,9 @@
     f.setAttribute('allowfullscreen','');
     stage.appendChild(f);
     stage.classList.add('is-embed','is-live-embed');
+    /* iframe-плеер: позицию внутри не узнать — отметим сам факт просмотра
+    (трейлер внутри liveProgressSend отсеивается) */
+    liveProgressSend(null,true);
   }
 
   /* грузим hls.js по цепочке источников; onload ≠ успех — страница
@@ -342,12 +374,16 @@
         }
       }
     });
-    v.addEventListener('timeupdate',function(){PL.t=v.currentTime||0;plPaint();});
+    /* LIVE_VID===v — событие принадлежит живому видео: при разборке
+       сцены (смена серии/источника) старое видео присылает pause уже
+       ПОСЛЕ смены VW.ep — такую позицию новому эпизоду не приписываем */
+    v.addEventListener('timeupdate',function(){PL.t=v.currentTime||0;plPaint();if(LIVE_VID===v&&PL.dur>0)liveProgressSend(PL.t/PL.dur);});
     v.addEventListener('play',function(){plSetPlaying(true);});
-    v.addEventListener('pause',function(){plSetPlaying(false);});
+    v.addEventListener('pause',function(){plSetPlaying(false);if(LIVE_VID===v&&PL.dur>0)liveProgressSend(PL.t/PL.dur,true);});
     v.addEventListener('ended',function(){
       plSetPlaying(false);
       PL.t=PL.dur;plPaint();
+      if(LIVE_VID===v)liveProgressSend(1,true);   /* досмотрели — прогресс зафиксирован */
       /* автопереход к следующей серии — как в старой версии */
       if(liveAutoplay&&liveHasEps&&!PL.trailer)nextEpisode();
     });
@@ -465,6 +501,7 @@
     }
     stage.classList.remove('is-live-empty');
     stage.classList.remove('is-embed');
+    PROG_T=0;   /* новый поток — сразу можно отправить позицию */
     var src=null;
     for(var i=0;i<liveItems.length;i++)if(liveItems[i].id===VW.src){src=liveItems[i];break;}
     if(!src)src=liveItems[0];
