@@ -64,7 +64,24 @@
      Теперь список сортируется по приоритету Alloha → Kodik → любой
      доступный — как в старой версии сайта;
    • превью-панель карточки показывает КАДРЫ тайтла (t.shots — первые
-     кадры его ленты «Кадры»), а не только широкий кадр/постер. */
+     кадры его ленты «Кадры»), а не только широкий кадр/постер.
+   v11 (продолжить просмотр с места остановки — alloha-мост, 2026-12-18):
+   • ИСТОРИЯ — ТОЛЬКО ОТ ДАННЫХ ПЛЕЕРА: alloha сам сообщает позицию
+     (postMessage-события timeupdate/play/pause/seek, JSON-строкой;
+     проверяем ev.source — чужое игнорируем). Плеер молчит — не пишем
+     ничего: таймер «iframe открыт 30 с» удалён, «открыл страницу и
+     ушёл» в историю больше не попадает (просили владельцы);
+   • ВОЗОБНОВЛЕНИЕ: серверный прогресс (время в сек — PUT
+     /players/progress теперь хранит time/duration) восстанавливает
+     источник/сезон/серию/озвучку при заходе: свой плеер встаёт на
+     video.currentTime, alloha получает команду seek каждые 1.8 с до
+     подтверждения (±10 с, до 40 попыток) + тост «Продолжаем с …»;
+     URL alloha строится с состоянием (?episode&season, домен
+     theatre→sansa — theatre игнорирует серию);
+   • их saveInfo (getTimeSave) зеркалит серию/озвучку, переключенные
+     ВНУТРИ плеера (окно 15 с после монтирования — устаревшие игнор);
+     озвучка больше не сбрасывается на первую при каждом заходе. */
+
 (function(){
   if(KuvionData.mode!=='live')return;
   if(!TP||!TP.id)return;
@@ -96,45 +113,48 @@
 
   /* ---------- прогресс просмотра («Продолжить просмотр» на главной) ----------
      Пока пользователь смотрит, шлём позицию на бэкенд: не чаще раза
-     в 15 с (timeupdate), принудительно — на паузе, в конце серии и при
-     уходе со страницы (pagehide, keepalive). Трейлер не считаем.
+     в 15 с, принудительно — на паузе, в конце серии и при уходе со
+     страницы (pagehide, keepalive). Трейлер не считаем.
 
-     «Посмотрел чуть-чуть» ≠ «открыл страницу»: первый progress уходит
-     только после РЕАЛЬНОГО просмотра —
-       • свой плеер (HLS): позиция достигла PROG_MIN_T=10 с воспроизведения
-         (до этого timeupdate/pause/pagehide молчат — открыл и закрыл,
-         ничего не записалось);
-       • внешний iframe: плеер открыт PROG_MIN_EMBED=30 с (таймер с
-         первого встраивания; источник можно менять — счётчик общий
-         на страницу). Раньше отметка уходила в момент встраивания, и
-         любой открытый тайтл — даже без секунды просмотра — попадал
-         в историю.
-     Внешние iframe-плееры позицию не отдают — для них pct=null:
-     бэкенд обновит источник/сезон/серию, не затирая уже сохранённую
-     позицию. Гостям progressSave не шлёт ничего сам. */
+     «Посмотрел чуть-чуть» ≠ «открыл страницу»: отметка уходит ТОЛЬКО
+     от данных самого плеера —
+       • свой плеер (HLS/Anilibria): timeupdate живого <video>, позиция
+         от 10 с воспроизведения;
+       • внешний iframe: только события postMessage от плеера (alloha
+         присылает timeupdate во время игры). Плеер молчит — не пишем
+         ничего, сколько бы страница ни была открыта: раньше тайтл
+         попадал в историю от одного факта открытой вкладки.
+     Вместе с процентом уходит точное время (сек) и длительность — по
+     ним страница возобновляет просмотр, а карта «Продолжить» честно
+     пишет «Осталось ~N мин». Гостям progressSave не шлёт ничего сам. */
   var PROG_T=0;
-  var PROG_MIN_T=10;        /* с: позиция своего плеера для первой отправки */
-  var PROG_MIN_EMBED=30000; /* мс: сколько iframe должен быть открыт */
-  var PROG_EMBED_T=0;       /* мс: во сколько встроен первый iframe */
-  var PROG_EMBED_TIMER=0;   /* таймер первой отправки iframe-отметки */
-  function liveProgressSend(pct,force,keepalive){
+  var PROG_MIN_T=10;        /* с: минимальная позиция для первой отправки */
+  var PROG_MIN_RESUME=60;   /* с: меньше — возобновлять нечего, смотрим с нуля */
+  function liveProgressSend(pct,force,keepalive,timeSec,durSec){
     if(PL.trailer||!TP.id)return;
-    if(!force&&nowMs()-PROG_T<15000)return;   /* не чаще раза в 15 с */
-    /* iframe: позицию не знаем — до PROG_MIN_EMBED открыт не считается */
-    if(typeof pct!=='number'||!isFinite(pct)||pct<0){
-      if(!PROG_EMBED_T||nowMs()-PROG_EMBED_T<PROG_MIN_EMBED)return;
-    }else if(PL.t<PROG_MIN_T){
-      /* свой плеер: мало насмотрено — в историю рано
-         (позиция известна — значит это не iframe-заглушка) */
-      return;
+    var embed=stage.classList.contains('is-live-embed');
+    /* время: из аргументов (событие плеера) или последнее известное */
+    var t=(typeof timeSec==='number'&&isFinite(timeSec))?timeSec:(embed?KB.t:PL.t);
+    var d=(typeof durSec==='number'&&isFinite(durSec)&&durSec>0)?durSec:(embed?KB.dur:PL.dur);
+    /* ГЛАВНЫЙ фильтр: запись только от живых данных плеера */
+    if(embed){
+      if(!KB.alive||KB.srcId!=='alloha')return;   /* alloha молчит — не пишем */
+    }else if(!LIVE_VID){
+      return;                                     /* свой плеер не смонтирован */
     }
+    if(!(t>PROG_MIN_T))return;                    /* открыл и закрыл — не история */
+    if(!force&&nowMs()-PROG_T<15000)return;       /* не чаще раза в 15 с */
+    var pctOut=(typeof pct==='number'&&isFinite(pct)&&pct>=0)?Math.max(0,Math.min(1,pct)):null;
+    if(pctOut==null&&d>0)pctOut=Math.max(0,Math.min(1,t/d));
     PROG_T=nowMs();
     KuvionData.api.progressSave(TP.id,{
       source:VW.src||null,
       season:VW.season||null,
       episode:VW.ep||null,
       voice:VW.voice||null,
-      pct:(typeof pct==='number'&&isFinite(pct))?Math.max(0,Math.min(1,pct)):null
+      pct:pctOut,
+      time:Math.floor(t)>0?Math.floor(t):null,
+      duration:d>0?Math.round(d):null
     },!!keepalive);
   }
   function nowMs(){return Date.now()}
@@ -142,9 +162,175 @@
      (пороги те же — мгновенное «открыл и закрыл» не записывается) */
   addEventListener('pagehide',function(){
     if(PL.trailer||!TP.id)return;
-    if(LIVE_VID&&PL.dur>0&&PL.t>=PROG_MIN_T)liveProgressSend(PL.t/PL.dur,true,true);
-    else if(stage.classList.contains('is-live-embed')
-           &&PROG_EMBED_T&&nowMs()-PROG_EMBED_T>=PROG_MIN_EMBED)liveProgressSend(null,true,true);
+    if(LIVE_VID&&PL.dur>0&&PL.t>=PROG_MIN_T)liveProgressSend(PL.t/PL.dur,true,true,PL.t,PL.dur);
+    else if(stage.classList.contains('is-live-embed')&&KB.alive&&KB.t>=PROG_MIN_T)
+      liveProgressSend(null,true,true,KB.t,KB.dur);
+  });
+
+  /* ---------- alloha: postMessage-мост к их плееру ----------
+     Их iframe сам сообщает позицию в parent (JSON-строкой):
+       {event:'timeupdate'|'play'|'pause'|'seek', time:754}
+       {event:'duration', time:1440}
+       {event:'getTimeSave', saveInfo:{time,translation,idTranslation,serial}}
+     Команды туда же (тоже JSON-строкой): getTimeSave / seek / play /
+     pause / duration. По событиям пишем историю (см. liveProgressSend),
+     командами — возобновляем позицию при повторном заходе. Всё, что
+     приходит не от contentWindow НАШЕГО iframe — игнор (ev.source). */
+  var KB={iframe:null,srcId:'',t:0,dur:0,alive:false,
+          seek:null,       /* {target,tries} — ждём подтверждения ±10 с */
+          mirror:0,        /* setInterval опроса getTimeSave (зеркало состояния) */
+          mountedAt:0,      /* когда смонтирован iframe — фильтр устаревшего saveInfo */
+          trans:[]};       /* [{id,name}] — озвучки alloha (id из URL перевода) */
+  /* LIVE_RESUME — точка возобновления с сервера ({src,season,ep,time});
+     срабатывает один раз, только если источник/сезон/серия совпали */
+  var LIVE_RESUME=null;
+
+  function kbSend(cmd){
+    try{
+      if(KB.iframe&&KB.iframe.contentWindow)
+        KB.iframe.contentWindow.postMessage(JSON.stringify(cmd),'*');
+    }catch(_){}
+  }
+  function kbParseTime(raw){
+    /* saveInfo.time у alloha — строка «MM:SS»/«HH:MM:SS» после их
+     * timeFormat; умеем и число */
+    if(typeof raw==='number'&&isFinite(raw))return raw;
+    var p=String(raw||'').split(':').map(Number).reverse();
+    var s=0;
+    for(var i=0;i<p.length;i++)if(isFinite(p[i]))s+=p[i]*(i?Math.pow(60,i):1);
+    return s||0;
+  }
+  function kbMount(f,srcId){
+    /* смена источника/серии — прежний мост не слушаем */
+    kbTeardown();
+    if(srcId!=='alloha')return;          /* API говорит только alloha */
+    KB.iframe=f;
+    KB.srcId=srcId;
+    KB.mountedAt=Date.now();
+    /* озвучки с id: вытащим из URL переводов агрегатора (…&translation=66) */
+    KB.trans=kbCollectTranslations(srcId);
+    /* зеркало состояния: их локальный сейв (серия/озвучка, которые
+       пользователь мог переключить внутри плеера) — раз в 1.5 с, 20 раз */
+    var n=0;
+    kbSend({api:'getTimeSave'});
+    KB.mirror=setInterval(function(){
+      if(!KB.iframe){kbTeardown();return;}
+      if(++n>20){clearInterval(KB.mirror);KB.mirror=0;return;}
+      kbSend({api:'getTimeSave'});
+    },1500);
+    /* длительность спрашиваем до ответа (не больше 8 попыток) */
+    var dn=0,dt=setInterval(function(){
+      if(!KB.iframe||KB.dur>0||++dn>8){clearInterval(dt);return;}
+      kbSend({api:'duration'});
+    },1400);
+    /* возобновление: seek в их плеер до подтверждения (см. kbSeekLoop).
+       LIVE_RESUME не гасим для чужих embed/трейлера: точка живёт, пока
+       совпадают источник/сезон/серия — свой плеер проверит её сам */
+    if(LIVE_RESUME&&kbResumeMatch(LIVE_RESUME)&&LIVE_RESUME.time>PROG_MIN_RESUME){
+      KB.seek={target:Math.floor(LIVE_RESUME.time),tries:0};
+      kbSeekLoop();
+      toast('Продолжаем с '+plFmt(LIVE_RESUME.time));
+      LIVE_RESUME=null;
+    }
+  }
+  function kbTeardown(){
+    if(KB.mirror){clearInterval(KB.mirror);KB.mirror=0;}
+    if(KB.seek&&KB.seek.timer){clearTimeout(KB.seek.timer);}
+    KB.iframe=null;KB.srcId='';KB.t=0;KB.dur=0;KB.alive=false;KB.seek=null;KB.trans=[];
+  }
+  function kbCollectTranslations(srcId){
+    /* id озвучек alloha живут в URL переводов агрегатора; имя — рядом */
+    var rec=KB_DIRECT[srcId],out=[];
+    function grab(url,name){
+      var m=/[?&]translation=(?:t)?(\d+)/.exec(url||'');
+      if(m)out.push({id:m[1],name:name});
+    }
+    if(rec&&rec.translations&&rec.translations.length){
+      rec.translations.forEach(function(tr){grab(tr.iframeUrl,tr.name);});
+    }
+    return out;
+  }
+  function kbResumeMatch(r){
+    /* возобновляем только ту же позицию: тот же источник, серия и сезон */
+    if(!r||r.src!==VW.src)return false;
+    if(r.ep!=null&&VW.ep!=null&&Number(r.ep)!==Number(VW.ep))return false;
+    if(r.season!=null&&VW.season!=null&&Number(r.season)!==Number(VW.season))return false;
+    return true;
+  }
+  function kbSeekLoop(){
+    if(!KB.seek||!KB.iframe)return;
+    kbSend({api:'seek',value:KB.seek.target});
+    if(++KB.seek.tries>40){
+      /* так и не подтвердил — подскажем человеку отмотать самому */
+      KB.seek=null;
+      toast('Остановились на '+plFmt(KB.t||0)+' — отмотайте вручную');
+      return;
+    }
+    KB.seek.timer=setTimeout(kbSeekLoop,1800);
+  }
+  function kbHandle(m){
+    var t=(typeof m.time==='number'&&isFinite(m.time))?m.time:null;
+    if(m.event==='duration'&&t!=null){KB.dur=t;return;}
+    if((m.event==='timeupdate'||m.event==='play'||m.event==='pause'||m.event==='seek')&&t!=null){
+      KB.alive=true;                       /* плеер реально играет — данные живые */
+      KB.t=t;
+      /* seek-подтверждение: время встало около цели — хватит досылать */
+      if(KB.seek&&Math.abs(t-KB.seek.target)<=10)KB.seek=null;
+      if(m.event==='pause'||m.event==='seek')
+        liveProgressSend(null,true,false,t,KB.dur);   /* пауза/перемотка — сразу на сервер */
+      else if(t>PROG_MIN_T)
+        liveProgressSend(null,false,false,t,KB.dur);  /* во время игры — с троттлом 15 с */
+      return;
+    }
+    if(m.event==='getTimeSave'&&m.saveInfo){
+      /* их ЛОКАЛЬНЫЙ сейв: позицию для resume не берём (отстаёт и
+         привязана к устройству), нужны серия/озвучка, которые могли
+         переключить внутри плеера */
+      kbSyncSaveInfo(m.saveInfo);
+      return;
+    }
+  }
+  function kbSyncSaveInfo(si){
+    if(!si||typeof si!=='object')return;
+    var fresh=Date.now()-KB.mountedAt<15000;   /* 15 с после монтирования — их сейв может быть устаревшим */
+    var st=(si.serial&&typeof si.serial==='object')?si.serial:null;
+    if(st&&(st.season||st.episode)){
+      var same=(!st.season||Number(st.season)===Number(VW.season||0))&&
+               (!st.episode||Number(st.episode)===Number(VW.ep||0));
+      /* окно 15 с после монтирования — их сейв может быть устаревшим
+         (прошлый визит), игнор; после окна принимаем только свежие
+         переключения — время у них меньше минуты */
+      if(!same&&!fresh&&kbParseTime(si.time)<60){
+        /* пользователь переключил серию в самом плеере: отражаем в
+           состоянии страницы, чтобы история писалась с верной серией */
+        if(st.season)VW.season=Number(st.season);
+        if(st.episode)VW.ep=Number(st.episode);
+        vwSave();
+        renderDrops();
+      }
+    }
+    /* озвучку переключили внутри плеера: idTranslation → имя по URL-ам
+       переводов; зеркалим в наш дропдаун (без перезагрузки плеера) */
+    var mid=/^t?(\d+)$/.exec(String(si.idTranslation||''));
+    if(mid&&KB.trans.length){
+      for(var i=0;i<KB.trans.length;i++)
+        if(KB.trans[i].id===mid[1]&&KB.trans[i].name&&KB.trans[i].name!==VW.voice){
+          VW.voice=KB.trans[i].name;
+          vwSave();
+          renderDrops();
+          break;
+        }
+    }
+  }
+  /* единственный слушатель: только JSON-строки и только от НАШИХ iframe */
+  window.addEventListener('message',function(ev){
+    if(typeof ev.data!=='string'||ev.data.charAt(0)!=='{')return;
+    var msg=null;
+    try{msg=JSON.parse(ev.data);}catch(_){return;}
+    if(!msg||!msg.event)return;
+    var f=KB.iframe;
+    if(!f||ev.source!==f.contentWindow)return;   /* чужое — игнор */
+    kbHandle(msg);
   });
 
   /* ---------- Kinobox: зеркала агрегатора и браузерный фолбэк ----------
@@ -322,6 +508,7 @@
     liveSeekPct=null;
     liveSeekTarget=null;liveSeekBusy=false;liveScrub=false;liveResumeAfter=null;
     clearTimeout(liveSeekTimer);
+    kbTeardown();   /* мост к alloha уходит вместе с их iframe */
     var f=stage.querySelector('.pl-live-iframe');
     if(f)f.remove();
     var v=stage.querySelector('.pl-live-video');
@@ -336,26 +523,38 @@
     stage.classList.remove('is-loading');
   }
 
-  function liveEmbedIframe(url){
+  /* alloha понимает состояние в URL: ?episode=3&season=2&translation=66
+     (перевод — числом, без «t»). Домен theatre.stravers.live игнорирует
+     episode/season — меняем на рабочее зеркало sansa */
+  function kbBuildUrl(srcId,url){
+    if(srcId!=='alloha')return url;
+    var u=String(url||'');
+    if(VW.ep&&!/(^|[?&])episode=/.test(u)){
+      if(u.indexOf('theatre.stravers.live')>=0)
+        u=u.replace('theatre.stravers.live','sansa.stravers.live');
+      u+=(u.indexOf('?')<0?'?':'&')+'episode='+VW.ep;
+      if(VW.season&&VW.season>1)u+='&season='+VW.season;
+    }
+    return u;
+  }
+
+  function liveEmbedIframe(url,srcId){
+    srcId=srcId||VW.src;
     liveClearStage();
     var f=document.createElement('iframe');
     f.className='pl-live-iframe';
-    f.src=url;
-    f.allow='autoplay; fullscreen; encrypted-media; picture-in-picture';
+    /* allow у alloha: autoplay обязателен; referrerpolicy не ставим —
+       alloha требует Referer, с no-referrer отдаёт «контент не найден» */
+    f.src=kbBuildUrl(srcId,url);
+    f.allow='autoplay; fullscreen; encrypted-media; picture-in-picture; web-share';
     f.setAttribute('allowfullscreen','');
     stage.appendChild(f);
     stage.classList.add('is-embed','is-live-embed');
-    /* iframe-плеер: позицию внутри не узнать — отметим, что ДЕЙСТВИТЕЛЬНО
-       смотрели: первый iframe открыт уже 30 с (смена источника счётчик
-       не сбрасывает). Мгновенное «открыл страницу — закрыл» в историю
-       больше не попадает. */
-    if(!PROG_EMBED_T&&!PL.trailer){
-      PROG_EMBED_T=Date.now();
-      clearTimeout(PROG_EMBED_TIMER);
-      PROG_EMBED_TIMER=setTimeout(function(){
-        if(!PL.trailer&&stage.classList.contains('is-live-embed'))liveProgressSend(null,true);
-      },PROG_MIN_EMBED);
-    }
+    /* мост к alloha: события/команды postMessage (позиция, длительность,
+       seek для возобновления). Историю теперь пишут только события
+       САМОГО плеера (см. kbHandle) — таймера «iframe открыт 30 с»
+       больше нет: открыл страницу и ушёл — в историю не попадает */
+    kbMount(f,srcId);
   }
 
   /* грузим hls.js по цепочке источников; onload ≠ успех — страница
@@ -399,6 +598,14 @@
     v.addEventListener('loadedmetadata',function(){
       if(isFinite(v.duration)&&v.duration>0){
         PL.dur=v.duration;plPaint();
+        /* возобновление с сервера: та же серия/сезон/источник и время
+           10 с…(длительность−10 с) — продолжаем с места остановки */
+        if(LIVE_RESUME&&kbResumeMatch(LIVE_RESUME)&&
+           LIVE_RESUME.time>PROG_MIN_T&&LIVE_RESUME.time<v.duration-10){
+          try{v.currentTime=LIVE_RESUME.time;}catch(_){}
+          toast('Продолжаем с '+plFmt(LIVE_RESUME.time));
+        }
+        LIVE_RESUME=null;
         /* позиция после смены качества/источника */
         if(liveSeekPct!=null){
           try{v.currentTime=liveSeekPct*v.duration;}catch(_){ }
@@ -409,13 +616,13 @@
     /* LIVE_VID===v — событие принадлежит живому видео: при разборке
        сцены (смена серии/источника) старое видео присылает pause уже
        ПОСЛЕ смены VW.ep — такую позицию новому эпизоду не приписываем */
-    v.addEventListener('timeupdate',function(){PL.t=v.currentTime||0;plPaint();if(LIVE_VID===v&&PL.dur>0)liveProgressSend(PL.t/PL.dur);});
+    v.addEventListener('timeupdate',function(){PL.t=v.currentTime||0;plPaint();if(LIVE_VID===v&&PL.dur>0)liveProgressSend(PL.t/PL.dur,false,false,PL.t,PL.dur);});
     v.addEventListener('play',function(){plSetPlaying(true);});
-    v.addEventListener('pause',function(){plSetPlaying(false);if(LIVE_VID===v&&PL.dur>0)liveProgressSend(PL.t/PL.dur,true);});
+    v.addEventListener('pause',function(){plSetPlaying(false);if(LIVE_VID===v&&PL.dur>0)liveProgressSend(PL.t/PL.dur,true,false,PL.t,PL.dur);});
     v.addEventListener('ended',function(){
       plSetPlaying(false);
       PL.t=PL.dur;plPaint();
-      if(LIVE_VID===v)liveProgressSend(1,true);   /* досмотрели — прогресс зафиксирован */
+      if(LIVE_VID===v)liveProgressSend(1,true,false,PL.t,PL.dur);   /* досмотрели — прогресс зафиксирован */
       /* автопереход к следующей серии — как в старой версии */
       if(liveAutoplay&&liveHasEps&&!PL.trailer)nextEpisode();
     });
@@ -568,7 +775,7 @@
       PLQ.items=['Авто','2160p','1080p','720p','480p'];
       PLQ.cur='Авто';
       $('#plQ').textContent=PLQ.cur;
-      liveEmbedIframe(kbUrl);
+      liveEmbedIframe(kbUrl,src.id);
       return;
     }
     stage.classList.add('is-loading');
@@ -595,7 +802,7 @@
         PLQ.items=['Авто','2160p','1080p','720p','480p'];
         PLQ.cur='Авто';
         $('#plQ').textContent=PLQ.cur;
-        liveEmbedIframe(r.url);
+        liveEmbedIframe(r.url,src.id);
       }
     }).catch(function(e){
       stage.classList.remove('is-loading');
@@ -649,7 +856,7 @@
       if(pbt)pbt.classList.add('hidden');
       PL.dur=0;PL.t=0;plPaint();
       if(/\.(mp4|webm)(\?|#|$)/i.test(liveTrailer))liveNativeVideo(liveTrailer);
-      else liveEmbedIframe(liveTrailer);
+      else liveEmbedIframe(liveTrailer,'trailer');
       return;
     }
     if(!liveReady){
@@ -818,7 +1025,32 @@
     }else{
       VW.season=null;VW.ep=null;
     }
+    /* озвучку не теряем: прошлый выбор жив, пока он есть в списке
+       (раньше любой перезапуск сбрасывал дропдаун на первую) */
+    var vvo=VW.voice;
     VW.voice=(SRC_VOICES[VW.src]||[])[0]||'';
+    if(vvo&&(SRC_VOICES[VW.src]||[]).indexOf(vvo)>=0)VW.voice=vvo;
+
+    /* возобновление просмотра: серверный прогресс — самое свежее
+       состояние (последняя позиция, источник, сезон, серия, озвучка).
+       Открываем ровно его; точку (сек) доедут плееры: свой —
+       video.currentTime, alloha — postMessage-seek до подтверждения */
+    var TPpr=(TP&&TP.progress)||null;
+    if(TPpr&&TPpr.src&&srcPool.indexOf(TPpr.src)>=0){
+      VW.src=TPpr.src;
+      var nums2=SRC_SEASONS[VW.src]||[];
+      if(TPpr.season!=null&&(!nums2.length||nums2.indexOf(TPpr.season)>=0))
+        VW.season=TPpr.season;
+      if(TPpr.ep!=null){
+        var s2=null;
+        for(var k2=0;k2<SEASONS.length;k2++)if(SEASONS[k2].n===VW.season){s2=SEASONS[k2];break;}
+        VW.ep=Math.min(Math.max(1,TPpr.ep),s2&&s2.count?s2.count:Math.max(1,TPpr.ep));
+      }
+      var vs2=SRC_VOICES[VW.src]||[];
+      if(TPpr.voice&&vs2.indexOf(TPpr.voice)>=0)VW.voice=TPpr.voice;
+      LIVE_RESUME={src:VW.src,season:VW.season,ep:VW.ep,
+                   time:(typeof TPpr.time==='number'&&TPpr.time>0)?TPpr.time:0};
+    }
     liveApply();
   }
 
