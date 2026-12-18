@@ -110,6 +110,18 @@
   var liveRecoverN=0,liveRecoverT=0;
   var VOL_KEY='kuvion_vol_v1';
   var pvFillDemo=pvFill;   /* базовое заполнение превью (перед wideList) */
+  /* v11.1: чем смонтирован живой плеер ({src,season,ep,voice}); null — ничего.
+     Нужен, чтобы «Продолжить»/«Смотреть» и клик по сцене НЕ пересоздавали
+     уже стоящий плеер: пересборка iframe роняла точку возобновления
+     (seek уходит в плеер только в момент монтирования) и заново
+     показывала плашку «Загружаем плеер…» */
+  var liveMounted=null;
+  function liveMountedSame(){
+    return !!(liveMounted&&liveMounted.src===VW.src&&
+      Number(liveMounted.season||0)===Number(VW.season||0)&&
+      Number(liveMounted.ep||0)===Number(VW.ep||0)&&
+      String(liveMounted.voice||'')===String(VW.voice||''));
+  }
 
   /* ---------- прогресс просмотра («Продолжить просмотр» на главной) ----------
      Пока пользователь смотрит, шлём позицию на бэкенд: не чаще раза
@@ -176,7 +188,7 @@
      pause / duration. По событиям пишем историю (см. liveProgressSend),
      командами — возобновляем позицию при повторном заходе. Всё, что
      приходит не от contentWindow НАШЕГО iframe — игнор (ev.source). */
-  var KB={iframe:null,srcId:'',t:0,dur:0,alive:false,
+  var KB={iframe:null,srcId:'',t:0,dur:0,alive:false,playing:false,
           seek:null,       /* {target,tries} — ждём подтверждения ±10 с */
           mirror:0,        /* setInterval опроса getTimeSave (зеркало состояния) */
           mountedAt:0,      /* когда смонтирован iframe — фильтр устаревшего saveInfo */
@@ -274,6 +286,11 @@
     if((m.event==='timeupdate'||m.event==='play'||m.event==='pause'||m.event==='seek')&&t!=null){
       KB.alive=true;                       /* плеер реально играет — данные живые */
       KB.t=t;
+      KB.playing=(m.event!=='pause');     /* v11.1: честный play/pause для plToggle */
+      /* v11.1: панель сайта отражает состояние внешнего плеера (кнопка
+         play/пауза), не пересоздавая iframe */
+      if(m.event==='play')plSetPlaying(true);
+      else if(m.event==='pause')plSetPlaying(false);
       /* seek-подтверждение: время встало около цели — хватит досылать */
       if(KB.seek&&Math.abs(t-KB.seek.target)<=10)KB.seek=null;
       if(m.event==='pause'||m.event==='seek')
@@ -505,6 +522,7 @@
 
   function liveClearStage(){
     LIVE_VID=null;
+    liveMounted=null;      /* v11.1: смонтированного плеера больше нет */
     liveSeekPct=null;
     liveSeekTarget=null;liveSeekBusy=false;liveScrub=false;liveResumeAfter=null;
     clearTimeout(liveSeekTimer);
@@ -550,6 +568,9 @@
     f.setAttribute('allowfullscreen','');
     stage.appendChild(f);
     stage.classList.add('is-embed','is-live-embed');
+    /* v11.1: запоминаем, ЧТО смонтировано — «Продолжить» не должен
+       пересоздавать этот же плеер и терять позицию */
+    liveMounted=(srcId!=='trailer')?{src:srcId,season:VW.season,ep:VW.ep,voice:VW.voice}:null;
     /* мост к alloha: события/команды postMessage (позиция, длительность,
        seek для возобновления). Историю теперь пишут только события
        САМОГО плеера (см. kbHandle) — таймера «iframe открыт 30 с»
@@ -591,6 +612,8 @@
     /* is-embed НЕ добавляем: наша панель остаётся на сцене */
     stage.classList.add('is-live-hls');
     LIVE_VID=v;
+    /* v11.1: состояние смонтированного потока (трейлер — не в счёт) */
+    liveMounted=PL.trailer?null:{src:VW.src,season:VW.season,ep:VW.ep,voice:VW.voice};
     /* v5: громкость — сохранённая пользователем (kuvion_vol_v1) */
     try{v.volume=VOL.level;v.muted=VOL.muted;}catch(_){}
     volUI();
@@ -836,6 +859,13 @@
       try{LIVE_VID.paused?LIVE_VID.play().catch(function(){}):LIVE_VID.pause();}catch(_){}
       return;
     }
+    /* v11.1: внешний плеер уже смонтирован — управляем им через мост
+       (postMessage play/pause), а НЕ пересборкой iframe: пересборка
+       сбрасывала позицию и показывала «Загружаем плеер…» */
+    if(KB.iframe&&KB.srcId){
+      kbSend({api:KB.playing?'pause':'play'});
+      return;
+    }
     if(!liveReady)return;      /* пусто/загрузка — макета нет, играть нечего */
     liveAutoplay=true;
     liveApply();
@@ -862,6 +892,17 @@
     if(!liveReady){
       stage.classList.add('is-loading');
       $('#plLoadText').textContent='Загружаем плееры…';
+      return;
+    }
+    /* v11.1: «Продолжить»/«Смотреть» не пересобирает уже стоящий плеер.
+       На загрузке страницы плеер монтируется сразу (вместе с точкой
+       возобновления), и нажатие кнопки пересоздавало iframe — точка
+       терялась и заново показывалась «Загружаем плеер…». Тот же
+       источник/сезон/серия/озвучка — просто показываем стоящий
+       плеер; своё видео — ещё и запускаем */
+    if(!PL.trailer&&liveMountedSame()&&
+       (stage.querySelector('.pl-live-iframe,.pl-live-video'))){
+      if(LIVE_VID){try{var pStart2=LIVE_VID.play();if(pStart2&&pStart2.catch)pStart2.catch(function(){});}catch(_){}}
       return;
     }
     liveApply();
