@@ -58,7 +58,38 @@ async def create_all() -> None:
     await ensure_search_support()
     await ensure_catalog_columns()
     await ensure_user_columns()
+    await ensure_progress_columns()
     await ensure_kinopoisk_images()
+
+
+async def ensure_progress_columns() -> None:
+    """watch_progress: колонки time/duration (позиция в секундах).
+
+    Позицию в секундах сообщают сами плееры (наш <video> и alloha через
+    postMessage) — по ней страница тайтла возобновляет просмотр с места
+    остановки. create_all не добавляет колонки к уже созданным таблицам:
+    докидываем вручную и для PostgreSQL, и для SQLite."""
+    cols = {"time": "DOUBLE PRECISION", "duration": "DOUBLE PRECISION"}
+    if get_settings().is_postgres:
+        async with get_engine().begin() as conn:
+            for name, decl in cols.items():
+                await conn.execute(
+                    text(f"ALTER TABLE watch_progress ADD COLUMN IF NOT EXISTS {name} {decl}")
+                )
+        return
+    from sqlalchemy import inspect as sa_inspect
+
+    def _sync(conn):  # noqa: ANN001
+        insp = sa_inspect(conn)
+        if "watch_progress" not in insp.get_table_names():
+            return
+        have = {c["name"] for c in insp.get_columns("watch_progress")}
+        for name, decl in cols.items():
+            if name not in have:
+                conn.execute(text(f"ALTER TABLE watch_progress ADD COLUMN {name} {decl}"))
+
+    async with get_engine().begin() as conn:
+        await conn.run_sync(_sync)
 
 
 async def ensure_kinopoisk_images() -> int:

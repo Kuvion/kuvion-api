@@ -110,10 +110,13 @@ class FakeKP:
             "films": [
                 {"filmId": 301, "nameRu": "Дюна", "nameEn": "Dune",
                  "rating": 8.0, "posterUrl": "https://img.kp/301.jpg",
-                 "professionKey": "ACTOR"},
+                 "professionKey": "ACTOR", "description": "Paul Atreides"},
                 {"filmId": 902, "nameRu": "Дюна: Часть вторая", "nameEn": "Dune: Part Two",
                  "rating": 8.1, "posterUrl": "https://img.kp/902.jpg",
                  "professionKey": "ACTOR"},
+                {"filmId": 904, "nameRu": "Дюна: Часть четвёртая", "nameEn": "Dune: Part Four",
+                 "rating": 7.0, "posterUrl": "https://img.kp/904.jpg",
+                 "professionKey": "PRODUCER"},
             ],
         }
 
@@ -309,6 +312,9 @@ async def run():
 
                 # ---------- 5) карточка актёра: факты, день рождения ----------
                 pid = cast[0]["id"]
+                t301_id = (await client.get(
+                    f"/api/v1/spaces/title", params={"id": "kp:301"})
+                ).json()["tp"]["id"]
                 r = await client.get("/api/v1/spaces/person", params={"id": pid, "mode": "people"})
                 assert r.status_code == 200, r.text
                 pn = r.json()["persons"]["people"]
@@ -317,8 +323,19 @@ async def run():
                 assert pn["facts"] == ["Факт 1", "Факт 2"]
                 assert any("27.12.1995" in m for m in pn["meta"]), pn["meta"]
                 assert any("Нью-Йорк" in m for m in pn["meta"]), pn["meta"]
-                # фильмография из карточки: обе работы с рейтингами
-                assert len(pn["film"]) == 2, pn["film"]
+                # фильмография из карточки: все работы с рейтингами
+                assert len(pn["film"]) == 3, pn["film"]
+                # ...и разделы по типу работ: «Актёр» первым, роли — имена
+                # персонажей (desc с Кинопоиска приоритетнее, роль из
+                # состава тайтла — фолбэк, профессия — последний)
+                groups = pn["filmGroups"]
+                assert [g["label"] for g in groups] == ["Актёр", "Продюсер"], groups
+                by_label = {g["label"]: g["film"] for g in groups}
+                roles = {f["id"]: f["role"] for f in by_label["Актёр"]}
+                assert roles.get(str(t301_id)) == "Paul Atreides", roles
+                assert "Пол Атрейдес" in roles.values(), roles
+                assert len(by_label["Продюсер"]) == 1, by_label
+                assert by_label["Продюсер"][0]["role"] == "Продюсер", by_label
 
                 # второй заход — описание и фильмография уже есть, в API не ходим
                 await client.get("/api/v1/spaces/person", params={"id": pid, "mode": "people"})
@@ -353,10 +370,10 @@ async def run():
                 async with get_sessionmaker()() as db:
                     fixed = await db.get(Person, legacy_id)
                     assert (fixed.extra or {}).get("kp_staff_id") == "631", fixed.extra
-                    assert len((fixed.extra or {}).get("kp_films") or []) == 2, fixed.extra
-                # обе работы Кинопоиска — в ленте (тайтл 301 уже в каталоге)
+                    assert len((fixed.extra or {}).get("kp_films") or []) == 3, fixed.extra
+                # все работы Кинопоиска — в ленте (тайтл 301 уже в каталоге)
                 film_ids = [f["id"] for f in d["persons"]["people"]["film"]]
-                assert len(film_ids) == 2, film_ids
+                assert len(film_ids) == 3, film_ids
                 assert fake.calls["staff"] == staff_calls + 1, fake.calls
                 assert fake.calls["person"] == 2, fake.calls
 

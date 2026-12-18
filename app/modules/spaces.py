@@ -303,11 +303,21 @@ async def _home_continue_watching(db, user) -> list[dict]:
         fallback = " · ".join(
             p for p in (KIND_RU.get(t.kind, t.kind), str(t.year) if t.year else "") if p
         )
+        # «осталось ~N мин»: время и длительность сообщают сами плееры
+        # (наш <video> и alloha через postMessage) — считаем честно
+        left = "Продолжить"
+        try:
+            tm, dur = float(prog.time or 0), float(prog.duration or 0)
+            if tm > 0 and dur > tm + 30:
+                mins = int(round((dur - tm) / 60))
+                left = f"Осталось ~{mins} мин" if mins > 0 else "Почти досмотрен"
+        except (TypeError, ValueError):
+            pass
         cont.append({
             "t": space_card(t),
             "sub": " · ".join(sub_parts) or fallback,
             "pct": round(prog.position_pct, 3),
-            "left": "Продолжить",
+            "left": left,
         })
     return cont
 
@@ -599,7 +609,8 @@ async def space_title(db, user, key: str = "") -> dict:
         p = await db.get(WatchProgress, {"user_id": user.id, "title_id": t.id})
         if p:
             prog = {"src": p.source_id, "season": p.season, "ep": p.episode,
-                    "voice": p.voice, "pct": round(p.position_pct, 3)}
+                    "voice": p.voice, "pct": round(p.position_pct, 3),
+                    "time": p.time, "duration": p.duration}
 
     tp = space_card(t, status)
     # кадры: в БД могла остаться старая запись с полными картинками
@@ -798,7 +809,11 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
     statuses = await _user_statuses(db, user, status_ids)
 
     titles_reg: dict[str, dict] = {}
-    film_items: list[dict] = []   # {id, role, href, _r, _y} — сортировка по рейтингу
+    # {group_label: [{id, role, href, _r, _y, _n}]} — разделы «Актёр»,
+    # «В роли себя», «Продюсер»…; внутри — сортировка по рейтингу
+    groups: dict[str, list[dict]] = {}
+    # плоская лента без повторов тайтлов (совместимость/фолбэк)
+    film_items: list[dict] = []
     seen_titles: set[int] = set()
 
     def _add_card(t: Title) -> dict:
@@ -806,11 +821,27 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
         titles_reg[str(t.id)] = card
         return card
 
-    def _add_film(card_id: str, role: str, rating: float, year: int, name: str) -> None:
-        film_items.append({
+    def _add_film(card_id: str, role: str, rating: float, year: int, name: str,
+                  group: str) -> None:
+        item = {
             "id": card_id, "role": role, "href": "/title/?id=" + card_id,
             "_r": rating, "_y": year, "_n": name,
-        })
+        }
+        groups.setdefault(group, []).append(item)
+        # один и тот же тайтл может быть и в «Актёр», и в «Продюсер» —
+        # это нормально (как на Кинопоиске); плоскую ленту не раздуваем
+        if card_id not in {e["id"] for e in film_items}:
+            film_items.append(item)
+
+    # группа работы: имя персонажа (desc с Кинопоиска) — значит играл
+    # роль → «Актёр» (камео HIMSELF/HERSELF тоже идут в «Актёр», как на
+    # Кинопоиске); иначе — русская подпись профессии
+    def _film_group(f: dict) -> str:
+        prof = str(f.get("prof") or "").upper()
+        if prof in ("ACTOR", "HIMSELF", "HERSELF") or (f.get("desc") or "").strip():
+            return "Актёр"
+        from app.services.kinopoisk_extras import PROFESSION_RU
+        return PROFESSION_RU.get(prof, "Актёр")
 
     if kp_films:
         from app.services.kinopoisk_extras import PROFESSION_RU
@@ -821,13 +852,19 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
                 continue
             kp = str(f.get("kp") or "")
             t = by_kp.get(kp)
+            # подпись: имя персонажа → профессия; имя приоритетнее:
+            # «Роль: Peter Parker / Spider-Man» информативнее «Актёр»
+            desc = str(f.get("desc") or "").strip()
+            prof_label = PROFESSION_RU.get(f.get("prof") or "", "Актёр")
             if t is not None:
                 if t.id in seen_titles:
                     continue
                 seen_titles.add(t.id)
                 card = _add_card(t)
-                _add_film(str(t.id), role_name.get(t.id) or PROFESSION_RU.get(f.get("prof") or "", "Актёр"),
-                          float(card.get("rating") or 0), t.year or 0, t.name_ru or "")
+                role = desc or role_name.get(t.id) or prof_label
+                _add_film(str(t.id), role,
+                          float(card.get("rating") or 0), t.year or 0, t.name_ru or "",
+                          _film_group(f))
             else:
                 card_id = "kp:" + kp
                 rating = float(f.get("rating") or 0)
@@ -844,24 +881,45 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
                     "added": None, "desc": None,
                     "kpOnly": True,
                 }
-                _add_film(card_id, PROFESSION_RU.get(f.get("prof") or "", "Актёр"),
-                          rating, 0, f.get("name") or "")
+                _add_film(card_id, desc or prof_label,
+                          rating, 0, f.get("name") or "",
+                          _film_group(f))
 
     # роли из БД, не покрытые фильмографией Кинопоиска (аниме-сезоны без
-    # kp-моста и т.п.) — как раньше, лентой ролей
+    # kp-моста и т.п.) — как раньше, лентой ролей; это сыгранные/озвученные
+    # роли из составов тайтлов: сэйю → «Озвучка», актёры → «Актёр»
     for r in role_rows:
         t = titles_by_id.get(r.title_id)
         if t is None or t.id in seen_titles:
             continue
         seen_titles.add(t.id)
         card = _add_card(t)
-        _add_film(str(t.id),
-                  r.character_role if not r.is_character else r.character_name,
-                  float(card.get("rating") or 0), t.year or 0, t.name_ru or "")
+        role = r.character_role if not r.is_character else r.character_name
+        _add_film(str(t.id), role,
+                  float(card.get("rating") or 0), t.year or 0, t.name_ru or "",
+                  "Озвучка" if is_seiyuu else "Актёр")
 
     # сильные работы сверху: рейтинг → год → название (без рейтинга — в конец)
     film_items.sort(key=lambda e: (-(e["_r"] or 0), -(e["_y"] or 0), e["_n"]))
     film = [{"id": e["id"], "role": e["role"], "href": e["href"]} for e in film_items]
+
+    # разделы фильмографии: у сэйю первым «Озвучка», у актёров «Актёр»;
+    # остальное — в порядке профессий, затем по количеству работ
+    from app.services.kinopoisk_extras import PROFESSION_ORDER
+    order_head = "Озвучка" if is_seiyuu else "Актёр"
+    prio = [order_head] + [x for x in PROFESSION_ORDER if x != order_head]
+    film_groups = []
+    for label in prio + sorted(
+            (g for g in groups if g not in prio),
+            key=lambda g: -len(groups[g])):
+        items = groups.get(label) or []
+        if not items:
+            continue
+        items.sort(key=lambda e: (-(e["_r"] or 0), -(e["_y"] or 0), e["_n"]))
+        film_groups.append({
+            "label": label,
+            "film": [{"id": e["id"], "role": e["role"], "href": e["href"]} for e in items],
+        })
 
     person_data = {
         "name": p.name_ru, "orig": p.name_orig, "photo": p.photo_url,
@@ -871,6 +929,7 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
         "facts": (p.extra or {}).get("facts") or [],
         "filmTitle": "Озвучивал" if is_seiyuu else "Где снимался",
         "film": film,
+        "filmGroups": film_groups,
         "chars": chars,
         "photos": (p.extra or {}).get("photos") or [],
     }

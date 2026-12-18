@@ -618,7 +618,9 @@ class ProgressIn(BaseModel):
     season: int | None = None
     episode: int | None = None
     voice: str | None = None
-    pct: float | None = None   # 0..1; None — позиция неизвестна (iframe-плеер)
+    pct: float | None = None        # 0..1; фолбэк, если время не известно
+    time: float | None = None       # сек — позиция от самого плеера
+    duration: float | None = None   # сек — длительность серии/фильма
 
 
 @router.get("/players/progress/{title_id}")
@@ -627,7 +629,8 @@ async def get_progress(title_id: int, user: CurrentUser, db: DbDep):
     if not row:
         return None
     return {"src": row.source_id, "season": row.season, "ep": row.episode,
-            "voice": row.voice, "pct": round(row.position_pct, 3)}
+            "voice": row.voice, "pct": round(row.position_pct, 3),
+            "time": row.time, "duration": row.duration}
 
 
 async def _prune_watch_history(db, user_id: int) -> None:
@@ -680,10 +683,11 @@ async def _touch_history(db, user_id: int, title_id: int) -> None:
 async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: DbDep):
     """Сохранить позицию просмотра — ряд «Продолжить просмотр» на главной.
 
-    Позицию знает только наш плеер (Anilibria/HLS): страница тайтла шлёт
-    её во время воспроизведения. Внешние iframe-плееры позицию не
-    отдают — страница присылает pct=None: обновляем источник/сезон/серию,
-    а уже сохранённую позицию не затираем.
+    Позицию сообщают сами плееры: наш <video> (Anilibria/HLS) и alloha
+    (postMessage-события timeupdate) шлют время в секундах; по нему же
+    страница тайтла возобновляет просмотр. Если время неизвестно (тихий
+    iframe-плеер без API), страница присылает pct=None и time=None:
+    обновляем источник/сезон/серию, уже сохранённую позицию не трогаем.
 
     Фильм, досмотренный почти до конца (pct ≥ 0.97), из «продолжить»
     убираем: продолжать нечего. Сериалы/аниме остаются — следующий
@@ -697,8 +701,14 @@ async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: D
     # «посмотрел хоть сколько-то» — тайтл уходит в историю
     await _touch_history(db, user.id, title_id)
 
+    # позиция в процентах: время точнее (сообщает плеер), pct — фолбэк
+    pct = data.pct
+    if data.time is not None and data.duration and data.duration > 0:
+        pct = data.time / data.duration
+        pct = max(0.0, min(1.0, pct))
+
     row = await db.get(WatchProgress, {"user_id": user.id, "title_id": title_id})
-    if data.pct is not None and title.kind == "film" and data.pct >= 0.97:
+    if pct is not None and title.kind == "film" and pct >= 0.97:
         if row is not None:
             await db.delete(row)
         await db.commit()
@@ -711,12 +721,16 @@ async def put_progress(title_id: int, data: ProgressIn, user: CurrentUser, db: D
     row.season = data.season
     row.episode = data.episode
     row.voice = data.voice
-    if data.pct is None:
-        # iframe: позиция неизвестна — не затираем уже записанную
+    if pct is None:
+        # позиция неизвестна — не затираем уже записанную
         if row.position_pct is None:
             row.position_pct = 0.0
     else:
-        row.position_pct = max(0.0, min(1.0, data.pct))
+        row.position_pct = max(0.0, min(1.0, pct))
+    if data.time is not None and data.time > 0:
+        row.time = data.time
+    if data.duration is not None and data.duration > 0:
+        row.duration = data.duration
     await db.commit()
     await _prune_watch_history(db, user.id)
     return {"ok": True}

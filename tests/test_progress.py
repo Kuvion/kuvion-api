@@ -74,13 +74,26 @@ async def run() -> None:
             r = await client.get(f"/api/v1/players/progress/{ids['anime']}", headers=auth)
             assert r.json()["pct"] == 0.42 and r.json()["ep"] == 5, r.text
 
+            # ---- время от плеера (сек): хранится и возвращается для
+            #      возобновления; pct вычисляется из time/duration точнее ----
+            r = await client.put(f"/api/v1/players/progress/{ids['anime']}", headers=auth,
+                                 json={"source": "anilibria", "season": 1, "episode": 5,
+                                       "voice": "AniLibria", "time": 754, "duration": 1440})
+            assert r.status_code == 200, r.text
+            r = await client.get(f"/api/v1/players/progress/{ids['anime']}", headers=auth)
+            j = r.json()
+            assert j["time"] == 754 and j["duration"] == 1440, j
+            assert abs(j["pct"] - 754 / 1440) < 0.01, f"pct из времени: {j['pct']}"
+
             # ---- iframe (pct=None): позиция не затирается ----
             r = await client.put(f"/api/v1/players/progress/{ids['anime']}", headers=auth,
                                  json={"source": "kodik", "season": 1,
                                        "episode": 6, "voice": None, "pct": None})
             assert r.status_code == 200, r.text
             r = await client.get(f"/api/v1/players/progress/{ids['anime']}", headers=auth)
-            assert r.json()["pct"] == 0.42, "позиция затёрлась!"   # позиция жива
+            # позиция жива (последняя — из времени плеера) и не обнулилась
+            assert abs(r.json()["pct"] - 754 / 1440) < 0.01, "позиция затёрлась!"
+            assert r.json()["time"] == 754, r.json()
             assert r.json()["ep"] == 6, r.text                     # серия обновилась
 
             # ---- лимит 30: 40 фильмов по чуть-чуть — остаются последние 30 ----

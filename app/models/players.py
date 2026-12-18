@@ -76,7 +76,13 @@ class TitlePlayer(Base):
 
 
 class WatchProgress(Base):
-    """«Вы остановились»: источник+сезон+серия+позиция (пользователь ↔ тайтл)."""
+    """«Вы остановились»: источник+сезон+серия+позиция (пользователь ↔ тайтл).
+
+    time/duration — позиция и длительность в СЕКУНДАХ: их сообщает сам
+    плеер (наш <video> или postMessage-события alloha). По ним страница
+    тайтла возобновляет просмотр с места остановки (currentTime/seek),
+    а карта «Продолжить просмотр» рисует полосу. position_pct остаётся
+    драйвером полосы, time/duration — источник точного возобновления."""
     __tablename__ = "watch_progress"
 
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
@@ -86,6 +92,8 @@ class WatchProgress(Base):
     episode: Mapped[int | None] = mapped_column(Integer)
     voice: Mapped[str | None] = mapped_column(String(128))   # выбранная озвучка (имя)
     position_pct: Mapped[float] = mapped_column(Float, default=0.0)  # 0..1
+    time: Mapped[float | None] = mapped_column(Float)   # сек — где остановились
+    duration: Mapped[float | None] = mapped_column(Float)  # сек — длительность серии/фильма
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

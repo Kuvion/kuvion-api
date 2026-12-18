@@ -789,7 +789,10 @@ async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
             if not staff_id:
                 return False
         need_facts = not person.description
-        need_films = "kp_films" not in (person.extra or {})
+        # kp_films_v — версия формата: v2 приносит имена персонажей (desc).
+        # Старые записи (без версии) переспрашиваем один раз — иначе
+        # страницы актёров навсегда остались бы без ролей
+        need_films = (person.extra or {}).get("kp_films_v") != KP_FILMS_V
         if not need_facts and not need_films:
             return False
         raw = await asyncio.wait_for(provider.person(staff_id), timeout=cfg.kp_extras_timeout)
@@ -823,6 +826,7 @@ async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
         extra["facts"] = facts
     if need_films and isinstance(raw.get("films"), list):
         extra["kp_films"] = _normalize_films(raw["films"])
+        extra["kp_films_v"] = KP_FILMS_V
     person.extra = extra
     await db.commit()
     log.info("[kp-extras] персона staff:%s (%s) дозаполнена%s",
@@ -835,6 +839,18 @@ async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
 # сколько работ фильмографии храним (у плодовитых актёров счёт идёт
 # на сотни — хватит с запасом; карточки-заглушки рисуются из этого списка)
 _FILMS_MAX = 200
+
+# версия формата extra["kp_films"]: v2 приносит desc — имя персонажа
+# («Peter Parker / Spider-Man»). Бамп версии перезапускает сборку
+# фильмографии для персон, уже заполненных по старому формату
+KP_FILMS_V = 2
+
+# порядок групп фильмографии на странице актёра: «Актёр» всегда
+# первым, дальше — по частоте встречаемости у конкретного человека
+PROFESSION_ORDER = [
+    "Актёр", "В роли себя", "Озвучка", "Режиссёр", "Сценарист",
+    "Продюсер", "Оператор", "Композитор", "Художник", "Монтажёр", "Перевод",
+]
 
 # русские подписи профессий Кинопоиска — подпись под карточкой тайтла
 # в фильмографии, когда роль не известна
@@ -862,7 +878,12 @@ def _normalize_films(films: list) -> list[dict]:
     Оставляем только съёмочные работы (актёр/камео/озвучка/съёмочная
     группа — как на Кинопоиске, фильтруем «NONE»), у каждой — постер и
     рейтинг: карточки на странице актёра не выглядят пустыми, даже если
-    тайтла ещё нет в каталоге."""
+    тайтла ещё нет в каталоге.
+
+    desc — имя персонажа из Кинопоиска («Peter Parker / Spider-Man»):
+    подпись под карточкой в фильмографии и признак «играл роль», а не
+    «числился в группе». У старых записей desc нет — их перезапускает
+    ensure_person_details по версии kp_films_v."""
     out: list[dict] = []
     seen: set[str] = set()
     for f in films:
@@ -882,6 +903,7 @@ def _normalize_films(films: list) -> list[dict]:
             "rating": _film_rating(f.get("rating")),
             "poster": (f.get("posterUrl") or "").strip() or None,
             "prof": str(f.get("professionKey") or "").strip().upper() or None,
+            "desc": (f.get("description") or "").strip() or None,
         })
         if len(out) >= _FILMS_MAX:
             break
