@@ -1,7 +1,7 @@
 """Модуль history: «История» — последние просмотренные тайтлы пользователя.
 
 Таблица watch_history ведётся модулем players (PUT /players/progress —
-момент, когда пользователь начал смотреть) и живёт отдельно от
+когда пользователь начал смотреть) и живёт отдельно от
 WatchProgress («Продолжить просмотр»): досмотренный до конца фильм из
 «продолжить» уходит, а в истории остаётся. Лимит — watch_history_max
 (~30 тайтлов на пользователя), при переполнении самые старые вытесняются.
@@ -9,6 +9,12 @@ WatchProgress («Продолжить просмотр»): досмотренн�
     GET    /api/v1/history              — список (свежие первыми)
     DELETE /api/v1/history/{title_id}    — убрать один тайтл (крестик)
     DELETE /api/v1/history               — очистить историю целиком
+
+Удаление из истории — «чистое»: вместе с записью истории убираем и
+прогресс просмотра (WatchProgress), чтобы тайтл пропал и с ряда
+«Продолжить просмотр» на главной (решение владельца: убрать из
+истории — убрать отовсюду; обратное не симметрично — крестик на
+карточке «Продолжить просмотр» историю не трогает).
 
 Карточка в ответе — те же поля, что у poster-card фронта (каталог), плюс
 watchedAt (когда смотрели) и progress («Сезон N Серия M · NN%», если
@@ -90,18 +96,27 @@ async def history_list(user: CurrentUser, db: DbDep, limit: int = 60):
 async def history_remove(title_id: int, user: CurrentUser, db: DbDep):
     """Убрать тайтл из истории (крестик на карточке страницы «История»).
 
-    Прогресс просмотра («Продолжить просмотр» на главной) не трогаем —
-    это разные списки: убрали из истории, но продолжать просмотр можно."""
+    Вместе с записью истории удаляем и прогресс просмотра — тайтл
+    уходит и с ряда «Продолжить просмотр» на главной (не остаётся
+    «удалил, а на главной он всё ещё висит»)."""
     row = await db.get(WatchHistory, {"user_id": user.id, "title_id": title_id})
     if row is not None:
         await db.delete(row)
-        await db.commit()
+    prog = await db.get(WatchProgress, {"user_id": user.id, "title_id": title_id})
+    if prog is not None:
+        await db.delete(prog)
+    await db.commit()
     return {"ok": True}
 
 
 @router.delete("/history")
 async def history_clear(user: CurrentUser, db: DbDep):
-    """Полная очистка истории пользователя («Очистить историю»)."""
+    """Полная очистка истории пользователя («Очистить историю»).
+
+    Прогресс просмотра («Продолжить просмотр» на главной) чистим
+    тоже — страница истории и главная показывают одно и то же
+    состояние: после очистки нигде не остаётся карточек."""
     await db.execute(delete(WatchHistory).where(WatchHistory.user_id == user.id))
+    await db.execute(delete(WatchProgress).where(WatchProgress.user_id == user.id))
     await db.commit()
     return {"ok": True}

@@ -98,16 +98,37 @@
      Пока пользователь смотрит, шлём позицию на бэкенд: не чаще раза
      в 15 с (timeupdate), принудительно — на паузе, в конце серии и при
      уходе со страницы (pagehide, keepalive). Трейлер не считаем.
+
+     «Посмотрел чуть-чуть» ≠ «открыл страницу»: первый progress уходит
+     только после РЕАЛЬНОГО просмотра —
+       • свой плеер (HLS): позиция достигла PROG_MIN_T=10 с воспроизведения
+         (до этого timeupdate/pause/pagehide молчат — открыл и закрыл,
+         ничего не записалось);
+       • внешний iframe: плеер открыт PROG_MIN_EMBED=30 с (таймер с
+         первого встраивания; источник можно менять — счётчик общий
+         на страницу). Раньше отметка уходила в момент встраивания, и
+         любой открытый тайтл — даже без секунды просмотра — попадал
+         в историю.
      Внешние iframe-плееры позицию не отдают — для них pct=null:
      бэкенд обновит источник/сезон/серию, не затирая уже сохранённую
-     позицию (запись создаётся, если её ещё не было — «хоть сколько-то
-     посмотрел» считается). Гостям progressSave не шлёт ничего сам. */
+     позицию. Гостям progressSave не шлёт ничего сам. */
   var PROG_T=0;
+  var PROG_MIN_T=10;        /* с: позиция своего плеера для первой отправки */
+  var PROG_MIN_EMBED=30000; /* мс: сколько iframe должен быть открыт */
+  var PROG_EMBED_T=0;       /* мс: во сколько встроен первый iframe */
+  var PROG_EMBED_TIMER=0;   /* таймер первой отправки iframe-отметки */
   function liveProgressSend(pct,force,keepalive){
     if(PL.trailer||!TP.id)return;
-    var now=Date.now();
-    if(!force&&now-PROG_T<15000)return;   /* не чаще раза в 15 с */
-    PROG_T=now;
+    if(!force&&nowMs()-PROG_T<15000)return;   /* не чаще раза в 15 с */
+    /* iframe: позицию не знаем — до PROG_MIN_EMBED открыт не считается */
+    if(typeof pct!=='number'||!isFinite(pct)||pct<0){
+      if(!PROG_EMBED_T||nowMs()-PROG_EMBED_T<PROG_MIN_EMBED)return;
+    }else if(PL.t<PROG_MIN_T){
+      /* свой плеер: мало насмотрено — в историю рано
+         (позиция известна — значит это не iframe-заглушка) */
+      return;
+    }
+    PROG_T=nowMs();
     KuvionData.api.progressSave(TP.id,{
       source:VW.src||null,
       season:VW.season||null,
@@ -116,11 +137,14 @@
       pct:(typeof pct==='number'&&isFinite(pct))?Math.max(0,Math.min(1,pct)):null
     },!!keepalive);
   }
-  /* уход со страницы/скрытие вкладки: успеть отправить последнюю позицию */
+  function nowMs(){return Date.now()}
+  /* уход со страницы/скрытие вкладки: успеть отправить последнюю позицию
+     (пороги те же — мгновенное «открыл и закрыл» не записывается) */
   addEventListener('pagehide',function(){
     if(PL.trailer||!TP.id)return;
-    if(LIVE_VID&&PL.dur>0)liveProgressSend(PL.t/PL.dur,true,true);
-    else if(stage.classList.contains('is-live-embed'))liveProgressSend(null,true,true);
+    if(LIVE_VID&&PL.dur>0&&PL.t>=PROG_MIN_T)liveProgressSend(PL.t/PL.dur,true,true);
+    else if(stage.classList.contains('is-live-embed')
+           &&PROG_EMBED_T&&nowMs()-PROG_EMBED_T>=PROG_MIN_EMBED)liveProgressSend(null,true,true);
   });
 
   /* ---------- Kinobox: зеркала агрегатора и браузерный фолбэк ----------
@@ -321,9 +345,17 @@
     f.setAttribute('allowfullscreen','');
     stage.appendChild(f);
     stage.classList.add('is-embed','is-live-embed');
-    /* iframe-плеер: позицию внутри не узнать — отметим сам факт просмотра
-    (трейлер внутри liveProgressSend отсеивается) */
-    liveProgressSend(null,true);
+    /* iframe-плеер: позицию внутри не узнать — отметим, что ДЕЙСТВИТЕЛЬНО
+       смотрели: первый iframe открыт уже 30 с (смена источника счётчик
+       не сбрасывает). Мгновенное «открыл страницу — закрыл» в историю
+       больше не попадает. */
+    if(!PROG_EMBED_T&&!PL.trailer){
+      PROG_EMBED_T=Date.now();
+      clearTimeout(PROG_EMBED_TIMER);
+      PROG_EMBED_TIMER=setTimeout(function(){
+        if(!PL.trailer&&stage.classList.contains('is-live-embed'))liveProgressSend(null,true);
+      },PROG_MIN_EMBED);
+    }
   }
 
   /* грузим hls.js по цепочке источников; onload ≠ успех — страница

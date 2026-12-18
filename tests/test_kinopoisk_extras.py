@@ -106,7 +106,15 @@ class FakeKP:
             "nameEn": "Timothee Chalamet", "posterUrl": "https://img.kp/shal.jpg",
             "profession": "Актер", "birthDate": "1995-12-27T00:00:00.000Z",
             "birthPlace": [{"value": "Нью-Йорк"}, {"value": "США"}],
-            "facts": ["Факт 1", "Факт 2"], "films": [],
+            "facts": ["Факт 1", "Факт 2"],
+            "films": [
+                {"filmId": 301, "nameRu": "Дюна", "nameEn": "Dune",
+                 "rating": 8.0, "posterUrl": "https://img.kp/301.jpg",
+                 "professionKey": "ACTOR"},
+                {"filmId": 902, "nameRu": "Дюна: Часть вторая", "nameEn": "Dune: Part Two",
+                 "rating": 8.1, "posterUrl": "https://img.kp/902.jpg",
+                 "professionKey": "ACTOR"},
+            ],
         }
 
     async def film(self, kp_id):
@@ -309,10 +317,48 @@ async def run():
                 assert pn["facts"] == ["Факт 1", "Факт 2"]
                 assert any("27.12.1995" in m for m in pn["meta"]), pn["meta"]
                 assert any("Нью-Йорк" in m for m in pn["meta"]), pn["meta"]
+                # фильмография из карточки: обе работы с рейтингами
+                assert len(pn["film"]) == 2, pn["film"]
 
-                # второй заход — описание уже есть, в API не ходим
+                # второй заход — описание и фильмография уже есть, в API не ходим
                 await client.get("/api/v1/spaces/person", params={"id": pid, "mode": "people"})
                 assert fake.calls["person"] == 1, fake.calls
+
+                # ---------- 6) персона из старой базы: без kp_staff_id ----------
+                # import_legacy до правки не сохранял связь с Кинопоиском:
+                # страница такого актёра показывала только тайтлы, открытые
+                # на сайте. ID восстанавливается по составу её тайтла —
+                # staff-ответ содержит staffId по совпадению имени
+                from app.models.catalog import Role
+                async with get_sessionmaker()() as db:
+                    t301 = (await db.execute(
+                        select(Title).where(Title.slug == "kp:301"))).scalar_one()
+                    legacy = Person(slug="kp631", name_ru="Дени Вильнёв",
+                                    name_orig="Denis Villeneuve", kind="people",
+                                    photo_url="https://img.kp/dir.jpg")
+                    db.add(legacy)
+                    await db.flush()
+                    db.add(Role(title_id=t301.id, person_id=legacy.id,
+                                is_character=False, character_role="Режиссёр",
+                                position=99))
+                    await db.commit()
+                    legacy_id = legacy.id
+                staff_calls = fake.calls["staff"]
+                r = await client.get("/api/v1/spaces/person",
+                                     params={"id": legacy_id, "mode": "people"})
+                assert r.status_code == 200, r.text
+                d = r.json()
+                assert d["filmPending"] is False, d
+                # staff_id восстановлен по составу kp:301 и фильмография собрана
+                async with get_sessionmaker()() as db:
+                    fixed = await db.get(Person, legacy_id)
+                    assert (fixed.extra or {}).get("kp_staff_id") == "631", fixed.extra
+                    assert len((fixed.extra or {}).get("kp_films") or []) == 2, fixed.extra
+                # обе работы Кинопоиска — в ленте (тайтл 301 уже в каталоге)
+                film_ids = [f["id"] for f in d["persons"]["people"]["film"]]
+                assert len(film_ids) == 2, film_ids
+                assert fake.calls["staff"] == staff_calls + 1, fake.calls
+                assert fake.calls["person"] == 2, fake.calls
 
                 await _wait_enrich_done()
             finally:

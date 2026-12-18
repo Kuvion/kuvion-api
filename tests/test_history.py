@@ -136,13 +136,13 @@ async def run() -> None:
             assert items[0]["id"] == str(film_ids[-1]), items[0]
             assert str(ids["anime"]) not in [x["id"] for x in items], "самый старый не вытеснился"
 
-            # ---- крестик: убрали один тайтл (прогресс не трогаем) ----
+            # ---- крестик: убрали один тайтл — уходит и из «продолжить» ----
             r = await client.delete(f"/api/v1/history/{film_ids[-1]}", headers=auth)
             assert r.status_code == 200, r.text
             r = await client.get("/api/v1/history", headers=auth)
             assert str(film_ids[-1]) not in [x["id"] for x in r.json()["items"]]
             r = await client.get(f"/api/v1/players/progress/{film_ids[-1]}", headers=auth)
-            assert r.json() is not None, "крестик истории удалил и прогресс!"
+            assert r.json() is None, "крестик истории не убрал прогресс с «Продолжить просмотр»"
             # повторный DELETE не падает
             r = await client.delete(f"/api/v1/history/{film_ids[-1]}", headers=auth)
             assert r.status_code == 200, r.text
@@ -156,6 +156,13 @@ async def run() -> None:
                 count = len((await db.execute(
                     select(WatchHistory.title_id))).scalars().all())
             assert count == 0, count
+            # и «Продолжить просмотр» пуст: прогресс тоже почищен —
+            # на главной после очистки истории карточек не остаётся
+            async with get_sessionmaker()() as db:
+                from app.models.players import WatchProgress
+                left = len((await db.execute(
+                    select(WatchProgress.title_id))).scalars().all())
+            assert left == 0, f"прогресс не почищен: {left}"
 
             # ---- фильмография актёра: каталог + заглушки kp:<id> ----
             r = await client.get(f"/api/v1/spaces/person?id={ids['person']}&mode=people")

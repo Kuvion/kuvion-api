@@ -264,7 +264,12 @@ async def import_title(db, row, genres_cache, countries_cache, stats,
 
 
 async def import_staff(db, cache_db_path: str, stats) -> None:
-    """Люди и составы из старой cache.db (таблицы kp_staff / kp_title_staff)."""
+    """Люди и составы из старой cache.db (таблицы kp_staff / kp_title_staff).
+
+    staff_id Кинопоиска сохраняем в extra["kp_staff_id"]: по нему страница
+    актёра собирает полную фильмографию (v1 /staff/{id}). Без связи
+    персона показывала бы только тайтлы, открытые на сайте, — тот самый
+    дефект, из-за которого фильмографию переносили на Кинопоиск."""
     conn = sqlite3.connect(f"file:{cache_db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     staff = {str(r["staff_id"]): r for r in conn.execute("SELECT * FROM kp_staff")}
@@ -282,20 +287,37 @@ async def import_staff(db, cache_db_path: str, stats) -> None:
         if not title_id:
             continue
 
-        person = await db.scalar(
-            select(Person).where(Person.slug == f"kp{row['staff_id']}")
-        )
+        # у старой базы slug «kp<id>», у новых персон — «kp-person:<id>»;
+        # существующую персону берём по любой из форм (или по имени), а
+        # недостающую kp-связь восстанавливаем на месте
+        person = None
+        for slug in (f"kp{row['staff_id']}", f"kp-person:{row['staff_id']}"):
+            person = await db.scalar(select(Person).where(Person.slug == slug))
+            if person is not None:
+                break
+        if person is None and (staff_row["name_ru"] or "").strip():
+            person = await db.scalar(select(Person).where(
+                Person.name_ru == staff_row["name_ru"], Person.kind == "people"))
         if person is None:
             person = Person(
-                slug=f"kp{row['staff_id']}",
+                slug=f"kp-person:{row['staff_id']}",
                 name_ru=staff_row["name_ru"] or staff_row["name_en"] or "Неизвестно",
                 name_orig=staff_row["name_en"],
                 kind="people",
                 photo_url=staff_row["poster_url"],
+                extra={
+                    "kp_staff_id": str(row["staff_id"]).strip() or None,
+                    "profession": (staff_row["profession"] or "").strip() or None,
+                },
             )
             db.add(person)
             await db.flush()
             stats["persons"] += 1
+        else:
+            extra = dict(person.extra or {})
+            if not extra.get("kp_staff_id") and str(row["staff_id"]).strip():
+                extra["kp_staff_id"] = str(row["staff_id"]).strip()
+                person.extra = extra
         position += 1
         db.add(Role(
             title_id=title_id, person_id=person.id, is_character=False,

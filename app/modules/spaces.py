@@ -707,10 +707,10 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
             ensure_person_details, ensure_person_details_bg, person_details_pending,
         )
 
-        # person_details_pending — корутина: без await она всегда
+        # person_details_pending — корутина с БД: без await она всегда
         # «истинна» (объект-корутина), и досборка запускалась на КАЖДЫЙ
         # заход — теперь проверка честная
-        if await person_details_pending(p):
+        if await person_details_pending(db, p):
             budget = get_settings().kp_extras_page_budget
             if budget <= 0:
                 await ensure_person_details(db, p)
@@ -728,7 +728,7 @@ async def space_person(db, user, person_id: int, mode: str = "people") -> dict:
                     )
             # не дождались или пусто в БД — досборка ещё в полёте: страница
             # рисует что есть и перезапрашивает фильмографию сама
-            film_pending = await person_details_pending(p)
+            film_pending = await person_details_pending(db, p)
     except Exception as ex:  # noqa: BLE001 — страница персоны не должна падать
         log.info("[person] карточка Кинопоиска не получена: %s", ex)
 

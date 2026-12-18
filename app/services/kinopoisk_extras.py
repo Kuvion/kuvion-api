@@ -28,7 +28,7 @@
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -272,19 +272,44 @@ async def _fetch_similars(provider, kp: str) -> list[dict]:
 
 
 async def _find_person(db: AsyncSession, staff_id: str, name_ru: str | None,
-                       name_orig: str | None) -> Person | None:
-    """Существующая персона: по slug kp-person:<id>, затем по имени."""
+                       name_orig: str | None, prof_text: str | None = None) -> Person | None:
+    """Существующая персона: по slug kp-person:<id>, затем по имени.
+
+    Нашли по имени персону без kp-связи (перенос из старой базы
+    import_legacy, созданная вручную) — восстанавливаем staffId прямо
+    здесь: staff-ответ тайтла уже в руках, отдельный запрос не нужен."""
     if staff_id:
         p = await db.scalar(select(Person).where(Person.slug == f"kp-person:{staff_id}"))
         if p is not None:
+            _reuse_staff_id(p, staff_id, prof_text)
             return p
     if name_ru:
         p = await db.scalar(select(Person).where(
             or_(Person.name_ru == name_ru, Person.name_ru == name_orig),
             Person.kind == "people"))
         if p is not None:
+            _reuse_staff_id(p, staff_id, prof_text)
             return p
     return None
+
+
+def _reuse_staff_id(p: Person, staff_id: str, prof_text: str | None) -> None:
+    """Дописать персональную связь с Кинопоиском, если её нет.
+
+    Без extra["kp_staff_id"] страница актёра не собирает фильмографию
+    (нечего спросить у /v1/staff/{id}) — такие персоны остаются с лентой
+    локальных тайтлов. JSON-колонку SQLAlchemy не видит мутаций —
+    переставляем extra целиком."""
+    if not staff_id:
+        return
+    extra = dict(p.extra or {})
+    if extra.get("kp_staff_id") == staff_id:
+        return
+    if not extra.get("kp_staff_id"):
+        extra["kp_staff_id"] = staff_id
+    if prof_text and not extra.get("profession"):
+        extra["profession"] = prof_text
+    p.extra = extra
 
 
 async def _persist_staff(db: AsyncSession, title: Title, staff: list[dict]) -> None:
@@ -307,7 +332,8 @@ async def _persist_staff(db: AsyncSession, title: Title, staff: list[dict]) -> N
             name_orig = (item.get("nameEn") or "").strip() or None
             if not name_ru and not name_orig:
                 continue
-            person = await _find_person(db, str(item.get("staffId") or ""), name_ru, name_orig)
+            person = await _find_person(db, str(item.get("staffId") or ""), name_ru, name_orig,
+                                        (item.get("professionText") or "").strip() or None)
             if person is None:
                 person = Person(
                     slug=_person_slug(str(item.get("staffId") or ""), name_ru or name_orig or "?"),
@@ -636,6 +662,99 @@ async def kp_similar_items(db: AsyncSession, title: Title) -> list[Title]:
     return out
 
 
+async def _resolve_staff_id(db: AsyncSession, person: Person, provider) -> str | None:
+    """Восстановить staffId Кинопоиска у персоны без kp-связи.
+
+    Персоны, перенесённые из старой базы (import_legacy --with-staff) и
+    созданные вручную, не несут extra["kp_staff_id"] — фильмографию для
+    них спросить не у кого, страница актёра показывает только локальные
+    тайтлы. ID восстанавливаем через любую работу персоны: состав
+    тайтла в Кинопоиске (v1 /staff?filmId=) содержит staffId каждого
+    человека, совпадение ищем по имени. Максимум 3 тайтла на попытку
+    (квота), неудача помнится сутки — чтобы не ходить в КП на каждый
+    заход страницы актёра."""
+    cfg = get_settings()
+    names = {(person.name_ru or "").strip(), (person.name_orig or "").strip()}
+    names.discard("")
+    if not names:
+        return None
+
+    rows = (await db.execute(
+        select(Title, ExternalId.value)
+        .join(Role, Role.title_id == Title.id)
+        .outerjoin(ExternalId, (ExternalId.title_id == Title.id)
+                   & (ExternalId.source == "kinopoisk"))
+        .where(Role.person_id == person.id)
+        .order_by(Role.position)
+        .limit(40)
+    )).all()
+    kp_list: list[str] = []
+    for t, kp in rows:
+        value = str(kp or "").strip()
+        if not value.isdigit() and t.slug and t.slug.startswith("kp:") and t.slug[3:].isdigit():
+            value = t.slug[3:]
+        if value.isdigit() and value not in kp_list:
+            kp_list.append(value)
+
+    for kp in kp_list[:3]:
+        try:
+            staff = await asyncio.wait_for(provider.staff(kp), timeout=cfg.kp_extras_timeout)
+        except Exception:  # noqa: BLE001 — зеркала КП бывают недоступны
+            continue
+        for item in staff or []:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("staffId") or "").strip()
+            if not sid.isdigit():
+                continue
+            n_ru = (item.get("nameRu") or "").strip()
+            n_en = (item.get("nameEn") or "").strip()
+            if (n_ru and n_ru in names) or (n_en and n_en in names):
+                extra = dict(person.extra or {})
+                extra["kp_staff_id"] = sid
+                extra.pop("kp_staff_try", None)
+                person.extra = extra
+                await db.commit()
+                log.info("[kp-extras] персона #%s (%s): staff_id восстановлен по kp:%s",
+                         person.id, person.name_ru, kp)
+                return sid
+    extra = dict(person.extra or {})
+    extra["kp_staff_try"] = datetime.now(timezone.utc).isoformat()
+    person.extra = extra
+    await db.commit()
+    return None
+
+
+def _staff_try_recent(person: Person) -> bool:
+    """Недавняя неудачная попытка восстановить staffId (кэш-«неделя зла
+    кончилась» — сутки), чтобы не дёргать Кинопоиск на каждом заходе."""
+    ts = (person.extra or {}).get("kp_staff_try")
+    if not ts:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(ts))
+    except (TypeError, ValueError):
+        return False
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - dt < timedelta(days=1)
+
+
+async def _person_has_kp_role(db: AsyncSession, person_id: int) -> bool:
+    """Есть ли у персоны работа на тайтле с ID Кинопоиска (внешний ID или
+    slug kp:<id>) — тогда staffId восстановим, а с ним и фильмографию."""
+    row = await db.execute(
+        select(Role.id)
+        .join(Title, Title.id == Role.title_id)
+        .outerjoin(ExternalId, (ExternalId.title_id == Title.id)
+                   & (ExternalId.source == "kinopoisk"))
+        .where(Role.person_id == person_id,
+               or_(ExternalId.value.isnot(None), Title.slug.like("kp:%")))
+        .limit(1)
+    )
+    return row.first() is not None
+
+
 async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
     """Карточка актёра: факты/рост/дата и место рождения + фильмография
     (v1 /staff/{id} — ответ уже содержит оба блока).
@@ -645,14 +764,13 @@ async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
     до появления description, полная фильмография — extra["kp_films"]
     (список тайтлов с постерами и рейтингами, как на старой версии
     сайта: «спрашивали Кинопоиск список тайтлов актёра»).
+
+    Персона без kp_staff_id (перенос из старой базы / создана вручную)
+    получает его прямо здесь — _resolve_staff_id ищет ID по любой
+    работе, дальше как обычно.
     """
     cfg = get_settings()
     if not cfg.kp_extras_enabled:
-        return False
-    staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
-    need_facts = not person.description
-    need_films = "kp_films" not in (person.extra or {})
-    if not staff_id or (not need_facts and not need_films) or person.id in _inflight:
         return False
 
     from app.services.kinopoisk_search import get_provider
@@ -661,8 +779,19 @@ async def ensure_person_details(db: AsyncSession, person: Person) -> bool:
     if provider is None:
         return False
 
+    if person.id in _inflight:
+        return False   # уже собирается параллельным запросом — не дублируем
+    staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
     _inflight.add(person.id)
     try:
+        if not staff_id:
+            staff_id = await _resolve_staff_id(db, person, provider)
+            if not staff_id:
+                return False
+        need_facts = not person.description
+        need_films = "kp_films" not in (person.extra or {})
+        if not need_facts and not need_films:
+            return False
         raw = await asyncio.wait_for(provider.person(staff_id), timeout=cfg.kp_extras_timeout)
     except Exception as ex:  # noqa: BLE001 — страница актёра не должна падать
         log.info("[kp-extras] персона staff:%s не получена: %s", staff_id, ex)
@@ -799,17 +928,27 @@ async def title_extras_pending(db: AsyncSession, title: Title) -> bool:
     return not await _has_roles(db, title.id) and not _marker_ok(state, "staff")
 
 
-async def person_details_pending(person: Person) -> bool:
-    """Нужно ли добирать карточку персоны (без запросов к API).
+async def person_details_pending(db: AsyncSession, person: Person) -> bool:
+    """Нужно ли добирать карточку персоны (дёшево, только БД).
 
     Фильмография — часть той же карточки: пока extra["kp_films"] нет,
-    страница актёра досборку ждёт/запускает (см. space_person)."""
+    страница актёра досборку ждёт/запускает (см. space_person). Персона
+    без kp_staff_id считается «на доборе», если у неё есть работа на
+    тайтле с ID Кинопоиска: staffId восстановим по составу её тайтла
+    (кроме случая, когда попытка недавно провалилась — сутки не тянем
+    Кинопоиск повторно). Досборка в полёте — тоже pending: страница
+    перезапросит пространство и дорисует ленту, когда данные лягут."""
     cfg = get_settings()
+    if not cfg.kp_extras_enabled:
+        return False
+    if person.id in _inflight:
+        return True
     staff_id = str((person.extra or {}).get("kp_staff_id") or "").strip()
-    return bool(
-        cfg.kp_extras_enabled and staff_id and person.id not in _inflight
-        and (not person.description or "kp_films" not in (person.extra or {}))
-    )
+    if staff_id:
+        return not person.description or "kp_films" not in (person.extra or {})
+    if _staff_try_recent(person):
+        return False
+    return await _person_has_kp_role(db, person.id)
 
 
 def _bg_done(fut: asyncio.Future, what: str) -> None:  # noqa: ANN001 — Task
