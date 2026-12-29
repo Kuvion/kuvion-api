@@ -1,8 +1,18 @@
-/* Kuvion — слой данных v3.5: ТОЛЬКО боевой API KuvionData.
+/* Kuvion — слой данных v3.6: ТОЛЬКО боевой API KuvionData.
    Демо-данных на сайте больше нет (решение владельца): все данные
    приходят с бэкенда kuvion-api — пространства /api/v1/spaces/*,
    каталог /api/v1/titles, поиск /api/v1/search, комментарии
    /api/v1/comments/*, уведомления /api/v1/users/me/notifications.
+
+   v3.6 (самолечение без F5 — рестарт бэкенда/смена туннеля):
+   • boot-запросы пространств (start()) при сети/5xx повторяются с
+     нарастающей паузой (~53 с), каждый раз перечитывая api-url.json
+     мимо кэшей: пока GitHub Pages пересобирает новый адрес туннеля,
+     страница стоит на скелетоне, а не пустая;
+   • «воскреситель»: если и после этого данных нет, раз в 30 с (и
+     сразу при возврате на вкладку) проверяется /api/v1/health —
+     сервер ожил, страница сама перезагружается (SWR-кэш прогрет),
+     пользователю не нужно нажимать F5.
 
    v3.5 (страница «История» + фильмография актёров):
    • api.history()/historyDelete()/historyClear() — история просмотров
@@ -306,14 +316,90 @@ function loadSpace(space,params,fresh){
       return Promise.resolve(hit);
     }
   }
-  return call(space,params).then(function(data){
+  /* boot-запросы (start()) проходят через самолечение bootCall:
+     сеть/5xx — повторяем с паузой, пока туннель не опубликует адрес */
+  var p=BOOT_ACTIVE
+    ?bootCall(space,params,0)
+    :call(space,params);
+  return p.then(function(data){
     live=true;
     if(ttl&&key)spaceCacheWrite(key,data);
     return data;
   },function(e){
-    console.warn('[kuvion-data] «'+space+'»: бэкенд недоступен ('+e.message+') — данных нет');
+    console.warn('[kuvion-data] «'+space+'»: бэкенд недоступен ('+((e&&e.message)||'сеть')+') — данных нет');
+    /* воскреситель — только для сети/5xx: 401 гостя — не поломка,
+    а перезагрузка при живом сервере превратилась бы в цикл */
+    if(isNetError(e))try{startResurrect()}catch(e2){}
     return page(space);
   });
+}
+
+/* ---------- v3.6: самолечение boot без перезагрузки страницы ----------
+   Сценарий: рестарт бэкенда → Quick Tunnel выдал НОВЫЙ адрес → лаунчер
+   публикует его в api-url.json → GitHub Pages пересобирается (~минуты).
+   Пока файл на Pages ещё старый, страница ходит на мёртвый туннель и
+   раньше откатывалась на пустой скелет — жил только F5. Теперь:
+   • boot-запросы пространств повторяются с нарастающей паузой (~53 с
+     суммарно), каждый раз перечитывая api-url.json мимо кэшей;
+   • не ожило за это время — как раньше пустое состояние, но в фоне
+     работает «воскреситель»: раз в 30 с (и сразу при возврате на
+     вкладку) проверяет /api/v1/health и, когда сервер ожил, сам
+     перезагружает страницу — кэш вкладки прогрет, рисуется мгновенно.
+     F5 пользователю нажимать не нужно; если он печатает в поле
+     ввода — перезагрузка откладывается до следующей проверки. */
+var BOOT_RETRY_DELAYS=[1500,4000,8000,15000,25000];
+var BOOT_ACTIVE=false;      /* true внутри start(), пока boot идёт */
+var BOOT_TOASTED=false;      /* тост о поиске сервера — один на страницу */
+
+function isNetError(e){
+  /* сеть/таймаут/5xx — лечим повтором; 4xx (401 без входа и т.п.) — нет */
+  return !e||!e.status||e.status>=500;
+}
+function bootDelay(ms){return new Promise(function(r){setTimeout(r,ms)})}
+function bootCall(space,params,attempt){
+  return call(space,params).catch(function(e){
+    if(!BOOT_ACTIVE||!isNetError(e))throw e;
+    if(attempt>=BOOT_RETRY_DELAYS.length)throw e;
+    if(!BOOT_TOASTED){
+      BOOT_TOASTED=true;
+      mylistToast('Ищем сервер Kuvion — данные появятся сами');
+    }
+    return bootDelay(BOOT_RETRY_DELAYS[attempt]).then(function(){
+      /* туннель мог смениться: api-url.json перечитываем мимо кэша,
+         база в localStorage обновится и для следующих загрузок */
+      return refreshBase().then(function(){
+        return bootCall(space,params,attempt+1);
+      });
+    });
+  });
+}
+
+/* ---------- «воскреситель»: сервер ожил — страница оживёт сама ---------- */
+var RESURRECT_INTERVAL=30000;
+var RESURRECT_ACTIVE=false;
+function startResurrect(){
+  if(RESURRECT_ACTIVE)return;
+  RESURRECT_ACTIVE=true;
+  var probe=function(){
+    callApi('/api/v1/health').then(function(){
+      /* сервер жив, а страница стоит на пустых данных: перезагружаем
+         сами (SWR-кэш уже прогрет — рисуется мгновенно). Не чаще раза
+         в 45 с и не сносим ввод пользователя */
+      var el=document.activeElement;
+      if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')&&el.value)return;
+      try{
+        var last=Number(sessionStorage.getItem('kuvion_auto_reload')||0);
+        if(Date.now()-last<45000)return;
+        sessionStorage.setItem('kuvion_auto_reload',String(Date.now()));
+      }catch(e2){}
+      location.reload();
+    },function(){/* ещё мёртв — ждём следующий тик */});
+  };
+  setInterval(probe,RESURRECT_INTERVAL);
+  /* вернулись на вкладку — проверяем сразу, не ждём таймер */
+  document.addEventListener('visibilitychange',function(){
+    if(document.visibilityState==='visible')setTimeout(probe,700);
+  },{passive:true});
 }
 
 /* ---------- предзагрузка страницы тайтла ----------
@@ -524,8 +610,10 @@ function part(spaces,fn){
 }
 function start(spaces){
   spaces=spaces||[];
+  BOOT_ACTIVE=true;   /* loadSpace внутри api[s]() видит boot-режим */
   Promise.all(spaces.map(function(s){return api[s]()}))
     .then(function(datas){
+      BOOT_ACTIVE=false;
       var bySpace={};
       spaces.forEach(function(s,i){bySpace[s]=datas[i]});
       parts.forEach(function(fn){
@@ -534,7 +622,13 @@ function start(spaces){
         catch(e){console.error('[kuvion-data] часть страницы упала:',e)}
       });
     })
-    .catch(function(e){console.error('[kuvion-data] start:',e)});
+    .catch(function(e){
+      /* сюда попадаем, только если в базе нет самого пространства —
+      это код-ошибка, а не сеть: перезагрузками не лечим (иначе цикл).
+      Сетевые отказы ловятся выше — в loadSpace */
+      BOOT_ACTIVE=false;
+      console.error('[kuvion-data] start:',e);
+    });
 }
 
 /* Последовательная загрузка внешних скриптов после инициализации

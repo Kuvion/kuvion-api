@@ -36,10 +36,21 @@ KIND_RU = {"film": "Фильм", "serial": "Сериал", "anime": "Аниме"
 # ---------- карточки ----------
 
 def _rating(t: Title) -> float | None:
-    if t.rating is not None:
-        return t.rating
+    """Рейтинг карточки: Кинопоиск — первичный источник (решение владельца).
+
+    У части тайтлов денормализованный rating == 0 при живом рейтинге на
+    Кинопоиске — карточка показывала «0.0». Порядок теперь такой:
+    рейтинг КП (extra.ratings.kp) → внутренний rating (> 0) → прочие
+    источники (primary/shikimori). Ноль — «рейтинга нет», а не значение;
+    рейтинг КП в extra пишет kinopoisk_extras (v2.2 /films/{id}).
+    """
     r = (t.extra or {}).get("ratings") or {}
-    return r.get("primary") or r.get("kp") or r.get("shikimori")
+    kp = r.get("kp")
+    if kp:
+        return kp
+    if t.rating:
+        return t.rating
+    return r.get("primary") or r.get("shikimori")
 
 
 def title_card(t: Title) -> dict:

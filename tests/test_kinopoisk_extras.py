@@ -47,7 +47,8 @@ class FakeKP:
     """Провайдер с записанными ответами — кадры, актёры, хронология, актёр."""
 
     def __init__(self):
-        self.calls = {"images": 0, "staff": 0, "sequels": 0, "similars": 0, "person": 0}
+        self.calls = {"images": 0, "staff": 0, "sequels": 0, "similars": 0,
+                      "film": 0, "person": 0}
 
     async def images(self, kp_id, img_type="STILL", page=1):
         self.calls["images"] += 1
@@ -121,6 +122,7 @@ class FakeKP:
         }
 
     async def film(self, kp_id):
+        self.calls["film"] += 1
         try:
             kp = int(kp_id)
         except (TypeError, ValueError):
@@ -245,11 +247,29 @@ async def run():
                     )).scalar_one()
                     assert (base.extra or {}).get("kp_similars") == ["911", "912"]
 
+                # рейтинг: Кинопоиск первичен — 7.4 из /films/{id} перекрывает
+                # внутренний 8.0 (раньше карточка показывала «0.0» при живом
+                # рейтинге на Кинопоиске — замечание владельца)
+                assert d["tp"]["rating"] == 7.4, d["tp"]["rating"]
+                async with get_sessionmaker()() as db:
+                    base = (await db.execute(
+                        select(Title).where(Title.slug == "kp:301")
+                    )).scalar_one()
+                    assert (base.extra or {}).get("ratings", {}).get("kp") == 7.4
+                    assert base.rating == 7.4
+                    assert (base.extra or {}).get("kp_extras", {}).get("rating", {}).get("n") == 1
+
                 # ---------- 2) маркеры: второй заход не ходит в API ----------
+                # film() общий у рейтинга и фонового обогащения карточек
+                # (902/903/911/912), поэтому его считаем отдельно (>= 1),
+                # а перманентность маркера рейтинга — ассертом n == 1 выше
                 r2 = await client.get("/api/v1/spaces/title", params={"id": "kp:301"})
                 assert r2.status_code == 200, r2.text
-                assert fake.calls == {"images": 1, "staff": 1, "sequels": 1,
-                                      "similars": 1, "person": 0}, fake.calls
+                assert {k: fake.calls[k] for k in
+                        ("images", "staff", "sequels", "similars", "person")} == \
+                    {"images": 1, "staff": 1, "sequels": 1,
+                     "similars": 1, "person": 0}, fake.calls
+                assert fake.calls["film"] >= 1, fake.calls
                 assert r2.json()["stills"] == d["stills"]
 
                 # ---------- 3) REST-эндпоинты — те же данные ----------

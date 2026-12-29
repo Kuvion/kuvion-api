@@ -38,7 +38,11 @@ async def seed_demo() -> None:
             poster_url="https://example.com/poster.jpg",
             description="Человечество сражается за выживание за стенами.",
             franchise_id=fr.id, season_number=1, timeline_kind="Сезон 1", timeline_position=1,
-            extra={"ratings": {"primary": 9.0, "shikimori": 9.0, "kp": 7.7}},
+            # похожее — ТОЛЬКО из extra["kp_similars"] (Кинопоиск): внутренний
+            # фолбэк «топ того же типа» убран — без реальных похожих секция
+            # на странице скрывается целиком
+            extra={"ratings": {"primary": 9.0, "shikimori": 9.0, "kp": 7.7},
+                   "kp_similars": ["1381125"]},
         )
         db.add(t)
         await db.flush()

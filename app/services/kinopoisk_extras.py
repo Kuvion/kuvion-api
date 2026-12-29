@@ -16,7 +16,10 @@
     сохраняется в titles.extra["kp_chronology"];
   • похожее → v2.2 /films/{id}/similars: как в старой версии
     (main.py::api_kp_details — similars), тайтлы записываются в БД,
-    цепочка kp-id — в extra["kp_similars"].
+    цепочка kp-id — в extra["kp_similars"];
+  • рейтинги → v2.2 /films/{id}: Кинопоиск/IMDB + голоса — в
+    extra["ratings"] и денормализованный rating (у части тайтлов он
+    был 0 при живом рейтинге на Кинопоиске).
 
 Экономия квоты (500 запросов/сут на ключ) — как в старой версии:
   • маркеры в titles.extra["kp_extras"]: собранное не переспрашиваем,
@@ -271,6 +274,92 @@ async def _fetch_similars(provider, kp: str) -> list[dict]:
     return out[:cfg.kp_similars_max]
 
 
+async def _fetch_rating(provider, kp: str) -> dict:
+    """Рейтинги тайтла: v2.2 /films/{id} — Кинопоиск первичным, IMDB рядом
+    (как у карточек поиска). Используется для тайтлов, у которых
+    денормализованный rating == 0/None, а на Кинопоиске рейтинг живой
+    (замечание владельца: сайт показывал «0.0» при живом рейтинге КП)."""
+    cfg = get_settings()
+    f = await asyncio.wait_for(provider.film(kp), timeout=cfg.kp_extras_timeout)
+    from app.providers.kinopoisk import KinopoiskProvider
+
+    card = KinopoiskProvider.normalize_film(f if isinstance(f, dict) else {})
+    return {
+        "kp": card.get("rating_kp"),
+        "kp_votes": int(card.get("rating_kp_votes") or 0),
+        "imdb": card.get("rating_imdb"),
+        "imdb_votes": int(card.get("rating_imdb_votes") or 0),
+    }
+
+
+def _persist_rating(title: Title, r: dict) -> bool:
+    """Рейтинги КП/IMDB → extra["ratings"], Кинопоиск — в денормализованный
+    rating (первичный источник карточек, см. catalog._rating).
+
+    True — что-то записано; False — рейтингов нет вовсе (маркер n=0,
+    перепроверим через kp_extras_retry_days: у только что вышедших
+    тайтлов КП добирает голоса с задержкой)."""
+    if not (r.get("kp") or r.get("imdb")):
+        return False
+    extra = dict(title.extra or {})
+    ratings = dict(extra.get("ratings") or {})
+    if r.get("kp") is not None:
+        ratings["kp"] = r["kp"]
+        ratings["kp_votes"] = int(r.get("kp_votes") or 0)
+        title.rating = r["kp"]                     # Кинопоиск первичен
+        if r.get("kp_votes") and not (title.vote_count or 0):
+            title.vote_count = int(r["kp_votes"])  # порядок «популярных»
+    if r.get("imdb") is not None:
+        ratings["imdb"] = r["imdb"]
+        ratings["imdb_votes"] = int(r.get("imdb_votes") or 0)
+    extra["ratings"] = ratings
+    title.extra = extra
+    return True
+
+
+async def _fetch_rating(provider, kp: str) -> dict:
+    """Рейтинги тайтла: v2.2 /films/{id} — Кинопоиск первичным, IMDB рядом
+    (как у карточек поиска). Для тайтлов, у которых денормализованный
+    rating == 0/None, а на Кинопоиске рейтинг живой (замечание
+    владельца: сайт показывал «0.0» при живом рейтинге КП)."""
+    cfg = get_settings()
+    f = await asyncio.wait_for(provider.film(kp), timeout=cfg.kp_extras_timeout)
+    from app.providers.kinopoisk import KinopoiskProvider
+
+    card = KinopoiskProvider.normalize_film(f if isinstance(f, dict) else {})
+    return {
+        "kp": card.get("rating_kp"),
+        "kp_votes": int(card.get("rating_kp_votes") or 0),
+        "imdb": card.get("rating_imdb"),
+        "imdb_votes": int(card.get("rating_imdb_votes") or 0),
+    }
+
+
+def _persist_rating(title: Title, r: dict) -> bool:
+    """Рейтинги КП/IMDB → extra["ratings"], Кинопоиск — в денормализованный
+    rating (первичный источник карточек, см. catalog._rating).
+
+    True — что-то записано; False — рейтингов нет вовсе (маркер n=0,
+    перепроверим через kp_extras_retry_days: у только что вышедших
+    тайтлов КП добирает голоса с задержкой)."""
+    if not (r.get("kp") or r.get("imdb")):
+        return False
+    extra = dict(title.extra or {})
+    ratings = dict(extra.get("ratings") or {})
+    if r.get("kp") is not None:
+        ratings["kp"] = r["kp"]
+        ratings["kp_votes"] = int(r.get("kp_votes") or 0)
+        title.rating = r["kp"]                     # Кинопоиск первичен
+        if r.get("kp_votes") and not (title.vote_count or 0):
+            title.vote_count = int(r["kp_votes"])  # порядок «популярных»
+    if r.get("imdb") is not None:
+        ratings["imdb"] = r["imdb"]
+        ratings["imdb_votes"] = int(r.get("imdb_votes") or 0)
+    extra["ratings"] = ratings
+    title.extra = extra
+    return True
+
+
 async def _find_person(db: AsyncSession, staff_id: str, name_ru: str | None,
                        name_orig: str | None, prof_text: str | None = None) -> Person | None:
     """Существующая персона: по slug kp-person:<id>, затем по имени.
@@ -495,7 +584,11 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
                 and not _marker_ok(state, "sequels"))
     need_sims = ("kp_similars" not in extra
                  and not _marker_ok(state, "similars"))
-    if not (need_stills or need_staff or need_seq or need_sims):
+    # рейтинг КП: у части тайтлов денормализованный rating == 0/None
+    # при живом рейтинге на Кинопоиске — карточки показывали «0.0»
+    need_rating = (not (extra.get("ratings") or {}).get("kp")
+                    and not _marker_ok(state, "rating"))
+    if not (need_stills or need_staff or need_seq or need_sims or need_rating):
         return fetched
 
     _inflight.add(title.id)
@@ -507,6 +600,7 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
             _fetch_staff(provider, kp) if need_staff else _skip([]),
             _fetch_sequels(provider, kp) if need_seq else _skip([]),
             _fetch_similars(provider, kp) if need_sims else _skip([]),
+            _fetch_rating(provider, kp) if need_rating else _skip(None),
             return_exceptions=True,
         )
 
@@ -554,6 +648,18 @@ async def ensure_title_extras(db: AsyncSession, title: Title) -> set[str]:
                     fetched.add("similars")
                 except Exception as ex:  # noqa: BLE001 — запись похожих не рушит остальное
                     log.info("[kp-extras] похожее kp:%s не записано: %s", kp, ex)
+
+        if need_rating:
+            res = results[4]
+            if isinstance(res, BaseException):
+                log.info("[kp-extras] рейтинг kp:%s не получен: %s", kp, res)
+            elif isinstance(res, dict):
+                try:
+                    ok = _persist_rating(title, res)
+                    _set_marker(state, "rating", 1 if ok else 0)
+                    fetched.add("rating")
+                except Exception as ex:  # noqa: BLE001 — запись рейтинга не рушит остальное
+                    log.info("[kp-extras] рейтинг kp:%s не записан: %s", kp, ex)
 
         if fetched:
             # extra перечитываем: _persist_sequels мог дописать kp_chronology
@@ -946,6 +1052,8 @@ async def title_extras_pending(db: AsyncSession, title: Title) -> bool:
             and not _marker_ok(state, "sequels"):
         return True
     if "kp_similars" not in extra and not _marker_ok(state, "similars"):
+        return True
+    if not (extra.get("ratings") or {}).get("kp") and not _marker_ok(state, "rating"):
         return True
     return not await _has_roles(db, title.id) and not _marker_ok(state, "staff")
 

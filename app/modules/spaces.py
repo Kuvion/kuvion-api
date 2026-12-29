@@ -532,32 +532,18 @@ async def space_title(db, user, key: str = "") -> dict:
             log.info("[title] хронология Кинопоиска не собрана: %s", ex)
 
     similar: list[Title] = []
-    # похожее — с Кинопоиска (extra["kp_similars"], собирает
-    # kinopoisk_extras — как similars старой версии); пусто → фолбэк
-    # на внутренний подбор по жанрам/рейтингам из каталога
+    # похожее — ТОЛЬКО с Кинопоиска (extra["kp_similars"], собирает
+    # kinopoisk_extras — как similars старой версии). Внутренний фолбэк
+    # «топ тайтлов того же типа по рейтингу» убран по замечанию владельца:
+    # без реальных похожих (Кинопоиск пуст/ещё собирается) секция на
+    # странице скрывается целиком — затычка из нерелевантных тайтлов
+    # выглядела как «похожие не те» на любом тайтле
     try:
         from app.services.kinopoisk_extras import kp_similar_items
 
         similar = await kp_similar_items(db, t)
     except Exception as ex:  # noqa: BLE001
         log.info("[title] похожее Кинопоиска не собрано: %s", ex)
-    if not similar:
-        if extras_pending:
-            # похожее ещё собирается (Кинопоиск): внутренний фолбэк
-            # «топ тайтлов того же типа» одинаков для ВСЕХ тайтлов —
-            # на холодной странице он выглядел как «похожие не те»
-            # (одни и те же на любом тайтле). Пока идёт сбор — список
-            # пуст, фронт дождётся настоящего ответа (extrasPending)
-            similar = []
-        else:
-            similar = list(await db.scalars(
-                select(Title)
-                .options(selectinload(Title.genres), selectinload(Title.countries))
-                .where(Title.kind == t.kind, Title.id != t.id,
-                       or_(Title.vote_count > 0, Title.rating.is_not(None)))
-                .order_by(func.coalesce(Title.rating, 0).desc(),
-                          func.coalesce(Title.vote_count, 0).desc(), Title.id).limit(7)
-            ))
     related_ids = {x.id for x in related}
     related.extend(x for x in similar if x.id not in related_ids)
 
