@@ -111,6 +111,11 @@ async def lifespan(_app: FastAPI):
 
     await close_kinopoisk()
 
+    # запасной клиент замеров CDN (hero_wide) — если создавался
+    from app.services.hero_wide import close_probe_client
+
+    await close_probe_client()
+
 
 def create_app() -> FastAPI:
     cfg = get_settings()

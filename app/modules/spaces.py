@@ -213,14 +213,23 @@ async def _home_build(db) -> dict:
             .limit(HOME_ROW_LIMIT)
         ))
 
-    # hero — первые карточки самого популярного ряда (как trending[0] у старой);
-    # сначала тайтлы с широкими кадрами: слайд без wide рисуется чёрным
+    # hero — первые карточки самого популярного ряда (как trending[0] у старой).
+    # СНАЧАЛА добираем широкий кадр каждому кандидату (hero_wide: обои/кадры
+    # Кинопоиска; квадратные обложки и растянутый постер в большом слайде
+    # выглядели плохо), затем сортируем: с широким кадром — вперёд
     top = rows_data["trend"] or list(await db.scalars(
         base.order_by(rated.desc(), Title.id).limit(13)))
     if top:
-        # «с широким кадром» = с живым (не-TMDB) широким кадром
-        with_wide = [t for t in top if drop_tmdb_urls(t.wide_urls)]
-        top = with_wide + [t for t in top if not drop_tmdb_urls(t.wide_urls)]
+        try:
+            from app.services.hero_wide import resolve_hero_wide
+            from app.services.kinopoisk_search import get_provider
+
+            resolved = await resolve_hero_wide(db, top, get_provider())
+        except Exception as ex:  # noqa: BLE001 — hero собирается и без добора
+            log.warning("[home] широкие кадры hero не добраны: %s", ex)
+            resolved = {}
+        # стабильная сортировка: внутри группы порядок популярности тот же
+        top.sort(key=lambda t: t.id not in resolved)
     hero_cards = top[:5] if top else []
 
     row_titles: list[Title] = []
@@ -238,7 +247,7 @@ async def _home_build(db) -> dict:
 # главная собирается редко (home_cache_ttl_min, по умолчанию сутки) и
 # раздаётся из сохранённого пула — как home_v5 в старой версии; замок не
 # даёт параллельных сборок (запрос пользователя + фоновое обновление)
-HOME_CACHE_KEY = "spaces_home_v2"
+HOME_CACHE_KEY = "spaces_home_v3"
 _home_rebuild_lock = asyncio.Lock()
 
 

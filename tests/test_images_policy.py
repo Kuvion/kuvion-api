@@ -8,7 +8,7 @@ image.tmdb.org части посетителей не грузится — TMDB-
   • миграция ensure_kinopoisk_images: постер в БД заменяется на
     стабильный адрес КП (kinopoiskapiunofficial.tech/images/posters/kp/
     {kp_id}.jpg), TMDB-фоны выпадают из wide_urls, кэш главной
-    (spaces_home_v2) сбрасывается; идемпотентна;
+    (spaces_home_v3) сбрасывается; идемпотентна;
   • слияние: _fill_existing — постер КП перезаписывает TMDB-заглушку,
     coverUrl КП идёт первым в wide, TMDB-фоны не остаются.
 """
@@ -79,7 +79,7 @@ async def run():
         await db.flush()
         tid = t.id
         db.add(ExternalId(title_id=tid, source="kinopoisk", value="6385370"))
-        db.add(CacheEntry(key="spaces_home_v2", payload={"hero": [{"poster": TMDB_POSTER}]}))
+        db.add(CacheEntry(key="spaces_home_v3", payload={"hero": [{"poster": TMDB_POSTER}]}))
         await db.commit()
 
     replaced = await ensure_kinopoisk_images()
@@ -91,7 +91,7 @@ async def run():
         assert t.wide_urls == [KP_COVER]
         # кэш главной сброшен
         home = (await db.execute(
-            select(CacheEntry).where(CacheEntry.key == "spaces_home_v2")
+            select(CacheEntry).where(CacheEntry.key == "spaces_home_v3")
         )).scalar_one_or_none()
         assert home is None, "кэш главной должен быть сброшен миграцией"
         # тайтл с чистыми картинками не тронут

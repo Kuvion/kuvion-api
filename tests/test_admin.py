@@ -136,7 +136,7 @@ async def run() -> None:
 
         # ---------- кэш главной ----------
         async with get_sessionmaker()() as db:
-            db.add(CacheEntry(key="spaces_home_v2", payload={"titles": {}}))
+            db.add(CacheEntry(key="spaces_home_v3", payload={"titles": {}}))
             await db.commit()
         r = await client.post("/api/v1/admin/home/invalidate", headers=KEY)
         assert r.status_code == 200, r.text

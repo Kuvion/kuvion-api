@@ -105,7 +105,7 @@ async def ensure_kinopoisk_images() -> int:
       • из wide_urls TMDB-ссылки убираются (широкий кадр приходит с
         полной карточкой КП — coverUrl; до этого карточки показывают
         постер, hero собирается из тайтлов с живыми wide);
-      • кэш главной (spaces_home_v2) сбрасывается — в нём лежали уже
+      • кэш главной (spaces_home_v3) сбрасывается — в нём лежали уже
         собранные карточки со старыми TMDB-ссылками.
 
     Новые записи TMDB-картинки больше не получают (tmdb_seed), поэтому
@@ -156,11 +156,13 @@ async def ensure_kinopoisk_images() -> int:
                     t.wide_urls = wide
                     changed = True
                 total += changed
-            # кэш главной мог хранить старые карточки со ссылками TMDB
+            # кэш главной мог хранить старые карточки со ссылками TMDB;
+            # заодно вычищаем и осиротевший ключ прошлой версии (v2)
             from app.models.core import CacheEntry
 
             stale = (await session.execute(
-                select(CacheEntry).where(CacheEntry.key == "spaces_home_v2")
+                select(CacheEntry).where(
+                    CacheEntry.key.in_(("spaces_home_v3", "spaces_home_v2")))
             )).scalars().all()
             for row in stale:
                 await session.delete(row)
