@@ -124,6 +124,20 @@ async def run() -> None:
             r = await client.get(f"/api/v1/players/progress/{film_ids[-1]}", headers=auth)
             assert r.json() is None, "досмотренный фильм остался в истории"
 
+            # ---- «Продолжить просмотр»: статус «Просмотрено» убирает тайтл ----
+            r = await client.put(f"/api/v1/players/progress/{film_ids[1]}", headers=auth,
+                                 json={"source": "alloha", "pct": 0.35})
+            assert r.status_code == 200, r.text
+            r = await client.get("/api/v1/spaces/home", headers=auth)
+            cont_ids = [int(c["t"]["id"]) for c in r.json()["cont"]]
+            assert film_ids[1] in cont_ids, "тайтл с прогрессом не попал в «Продолжить»"
+            r = await client.put(f"/api/v1/mylist/{film_ids[1]}", headers=auth,
+                                 json={"status": "watched"})
+            assert r.status_code == 200, r.text
+            r = await client.get("/api/v1/spaces/home", headers=auth)
+            cont_ids = [int(c["t"]["id"]) for c in r.json()["cont"]]
+            assert film_ids[1] not in cont_ids, "просмотренный тайтл остался в «Продолжить»"
+
             # ---- крестик: DELETE убирает запись ----
             r = await client.delete(f"/api/v1/players/progress/{ids['anime']}", headers=auth)
             assert r.status_code == 200, r.text

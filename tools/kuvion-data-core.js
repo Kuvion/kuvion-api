@@ -226,7 +226,18 @@ function call(space,params){
   });
 }
 function urlParam(name){
-  try{return new URLSearchParams(location.search).get(name)||''}catch(e){return ''}
+  try{
+    var v=new URLSearchParams(location.search).get(name);
+    if(v)return v;
+    /* красивые адреса /title/<id> и /person/<id>: id живёт в пути.
+       Страница тайтла при живом входе заменяет адрес на такой путь
+       (history.replaceState) — параметры при этом не теряются. */
+    if(name==='id'){
+      var m=location.pathname.match(/\/(?:title|person)\/(\d+)/);
+      if(m)return m[1];
+    }
+    return '';
+  }catch(e){return ''}
 }
 /* ---------- запросы вне пространств (плееры и др.) ----------
    Тот же адрес и токен, но путь передаётся целиком. Ошибки
@@ -824,7 +835,7 @@ var api={
     return callApi('/api/v1/mylist/'+encodeURIComponent(String(titleId)),{
       method:'PUT',body:patch||{}
     }).then(function(r){
-      patchSpaceCache('title',String(titleId),function(d){
+      spaceCachePatch('title',String(titleId),function(d){
         if(!d||!d.tp||String(d.tp.id)!==String(titleId))return;
         if(patch&&('status' in patch)){
           if(patch.status)d.tp.status=patch.status;else delete d.tp.status;

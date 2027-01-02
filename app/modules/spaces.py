@@ -291,14 +291,29 @@ async def _home_continue_watching(db, user) -> list[dict]:
     """«Продолжить просмотр» — персональный ряд (в кэш не попадает).
 
     Столько карточек, сколько храним истории (watch_history_max, 30):
-    бэкенд вытесняет старые при записи, здесь просто отдаём всё."""
+    бэкенд вытесняет старые при записи, здесь просто отдаём всё.
+
+    Тайтлы со статусом «Просмотрено»/«Брошено» из ряда убираем:
+    продолжать их нечего, а в истории просмотров они остаются.
+    Статус живёт в list_status (мой список) — присоединяем слева и
+    фильтруем; записи без строки в списке (NULL) остаются как раньше."""
     limit = get_settings().watch_history_max
     cont: list[dict] = []
     rows = await db.execute(
         select(Title, WatchProgress)
         .join(WatchProgress, WatchProgress.title_id == Title.id)
+        .outerjoin(
+            ListStatus,
+            (ListStatus.title_id == Title.id) & (ListStatus.user_id == user.id),
+        )
         .options(selectinload(Title.genres), selectinload(Title.countries))
         .where(WatchProgress.user_id == user.id)
+        .where(
+            or_(
+                ListStatus.status.is_(None),
+                ListStatus.status.notin_(("watched", "dropped")),
+            )
+        )
         .order_by(desc(WatchProgress.updated_at)).limit(limit)
     )
     for t, prog in rows:
