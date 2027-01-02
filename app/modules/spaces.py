@@ -1027,6 +1027,8 @@ async def space_mylist(db, user) -> dict:
             "ep": st.episodes_watched,
             "of": total or None,   # фильмы без прогресса: фейкового «из 1» нет
             "added": st.added_at.isoformat() if st.added_at else None,
+            # хронометраж для «часов просмотра» в статистике профиля
+            "min": t.duration_min or None,
         })
         cards[str(t.id)] = card
     return {"status": STATUS, "titles": cards}
@@ -1140,11 +1142,26 @@ async def space_profile(db, user) -> dict:
     if not user:
         raise ApiError("unauthorized", "Требуется вход", 401)
     from app.modules.auth import user_public
+    from app.models.users import UserSettings
     result = await db.execute(
         select(ListStatus.title_id).where(ListStatus.user_id == user.id)
     )
     lib_count = len(result.scalars().all())
-    return {"status": STATUS, "user": user_public(user), "stats": {"titles": lib_count}}
+    # сколько тайтлов помечено «Просмотрено» — карточка профиля показывает
+    # «в библиотеке» и «досмотрено» раздельно
+    watched = await db.scalar(
+        select(func.count()).select_from(ListStatus).where(
+            ListStatus.user_id == user.id, ListStatus.status == "watched")
+    )
+    s = await db.get(UserSettings, user.id)
+    appearance = (s.appearance if s else {}) or {}
+    user_card = {
+        **user_public(user),
+        "bio": appearance.get("bio") or "",
+        "banner": appearance.get("banner") or None,
+    }
+    return {"status": STATUS, "user": user_card,
+            "stats": {"titles": lib_count, "watched": watched or 0}}
 
 
 async def space_settings(db, user) -> dict:
@@ -1158,7 +1175,9 @@ async def space_settings(db, user) -> dict:
         "anim": (s.anim if s else {}) or {},
         "notify": (s.notify if s else {}) or {},
     }
-    return {"status": STATUS, "settings": settings}
+    from app.modules.auth import user_public
+
+    return {"status": STATUS, "settings": settings, "user": user_public(user)}
 
 
 async def space_plus(db, user) -> dict:

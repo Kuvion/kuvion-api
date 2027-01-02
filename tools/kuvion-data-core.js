@@ -181,6 +181,16 @@ function authToken(){
     return (j&&j.access)?j.access:null;
   }catch(e){return null}
 }
+/* свежая пара токенов от бэкенда (смена пароля, «выйти везде») —
+   кладём её в хранилище сеанса тем же форматом, что kuvion-auth */
+function authStoreTokens(t){
+  try{
+    if(!t||!t.accessToken)return t;
+    var payload={access:t.accessToken,refresh:t.refreshToken,user:t.user||null};
+    localStorage.setItem('kuvion_auth',JSON.stringify(payload));
+  }catch(e){}
+  return t;
+}
 
 /* ---------- вызов пространства бэкенда ---------- */
 var live=false;   /* стал ли хоть один запрос живым */
@@ -789,7 +799,52 @@ var api={
   commentDelete:function(cid){return callApi('/api/v1/comments/'+encodeURIComponent(cid),{method:'DELETE'})},
   /* уведомления авторизованного пользователя */
   notifsList:function(page){return callApi('/api/v1/users/me/notifications'+(page?'?page='+page:''))},
-  notifsRead:function(){return callApi('/api/v1/users/me/notifications/read',{method:'POST',body:[]})},
+  /* notifsRead(ids): пометить прочитанными; без аргументов — все сразу.
+     Возвращает ответ бэкенда, страницы после него перезаливают ленту */
+  notifsRead:function(ids){
+    return callApi('/api/v1/users/me/notifications/read',{
+      method:'POST',body:Array.isArray(ids)?ids:[]
+    });
+  },
+  /* ---------- аккаунт: профиль, настройки, пароль, сессии ----------
+     Всё, чем живёт страница «Настройки». me()/settingsSave() работают и
+     как «есть ли сеанс»: 401 → гость, страницы показывают заглушку. */
+  me:function(){return callApi('/api/v1/users/me')},
+  meSave:function(patch){
+    return callApi('/api/v1/users/me',{method:'PATCH',body:patch||{}})
+      .then(function(u){
+        /* ник/аватар сменились — подтянем их в хранилище сеанса,
+           чтобы шапка и другие страницы видели актуальные */
+        try{
+          var j=JSON.parse(localStorage.getItem('kuvion_auth')||'null');
+          if(j&&j.access){j.user=u;localStorage.setItem('kuvion_auth',JSON.stringify(j));}
+        }catch(e){}
+        return u;
+      });
+  },
+  settingsSave:function(patch){
+    return callApi('/api/v1/users/me/settings',{method:'PUT',body:patch||{}})
+      .catch(function(e){
+        console.warn('[kuvion-data] настройки не сохранены:',e&&e.message);
+        throw e;
+      });
+  },
+  /* passwordChange/logoutAll выписывают НОВУЮ пару токенов (все
+     другие устройства выходят): сохраняем их на место старых */
+  passwordChange:function(cur,nw){
+    return callApi('/api/v1/users/me/password',{
+      method:'PUT',body:{current:cur,new:nw}
+    }).then(function(r){authStoreTokens(r);return r;});
+  },
+  logoutAll:function(){
+    return callApi('/api/v1/users/me/logout-all',{method:'PUT',body:{}})
+      .then(function(r){authStoreTokens(r);return r;});
+  },
+  accountDelete:function(password){
+    return callApi('/api/v1/users/me',{
+      method:'DELETE',body:{password:password||null}
+    });
+  },
   /* подборки: список/создание/добавление-удаление тайтла */
   collsList:function(mine){return callApi('/api/v1/collections'+(mine?'?mine=1':''))},
   collCreate:function(data){return callApi('/api/v1/collections',{method:'POST',body:data||{}})},

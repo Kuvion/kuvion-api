@@ -3,11 +3,11 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.deps import CurrentUser, DbDep
 from app.core.errors import ApiError
-from app.models.users import Notification, User, UserSettings
+from app.models.users import Notification, RefreshToken, User, UserSettings
 
 router = APIRouter(tags=["users"])
 
@@ -34,7 +34,8 @@ async def me(user: CurrentUser, db: DbDep):
 class ProfileIn(BaseModel):
     handle: str | None = Field(default=None, min_length=2, max_length=20)
     display_name: str | None = Field(default=None, max_length=64)
-    avatar_url: str | None = Field(default=None, max_length=2048)
+    # data-URL тоже валиден: аватар загружается файлом и живёт в колонке Text
+    avatar_url: str | None = Field(default=None, max_length=400_000)
 
 
 @router.patch("/users/me")
@@ -57,6 +58,80 @@ async def update_me(data: ProfileIn, user: CurrentUser, db: DbDep):
     return user_public(user)
 
 
+class PasswordIn(BaseModel):
+    current: str
+    new: str = Field(min_length=8, max_length=128)
+
+
+@router.put("/users/me/password")
+async def change_password(data: PasswordIn, user: CurrentUser, db: DbDep):
+    """Смена пароля: проверяем текущий (bcrypt или унаследованный хэш
+    старого сайта), затем выписываем свежие токены — сессии на других
+    устройствах завершаются (token_version поднимается)."""
+    from app.core.security import hash_password, verify_legacy_password, verify_password
+
+    ok = (user.password_hash and verify_password(data.current, user.password_hash)) or (
+        user.legacy_hash and verify_legacy_password(data.current, user.legacy_hash, user.legacy_salt)
+    )
+    if not ok:
+        raise ApiError("bad_password", "Текущий пароль неверен", 403)
+    if not (any(c.isupper() for c in data.new) and any(c.islower() for c in data.new)
+            and any(c.isdigit() for c in data.new)):
+        raise ApiError("weak_password",
+                       "Новый пароль: минимум 8 символов, заглавная и строчная буквы, цифра", 422)
+    user.password_hash = hash_password(data.new)
+    user.legacy_hash = None
+    user.legacy_salt = None
+    user.token_version = (user.token_version or 0) + 1
+    for rt in await db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id)):
+        await db.delete(rt)
+    from app.modules.auth import issue_tokens
+
+    tokens = issue_tokens(db, user)
+    await db.commit()
+    return tokens
+
+
+class LogoutAllIn(BaseModel):
+    pass
+
+
+@router.put("/users/me/logout-all")
+async def logout_all(user: CurrentUser, db: DbDep):
+    """«Выйти со всех устройств»: поднимаем версию сессий и стираем
+    refresh-токены; текущему устройству сразу выписываем свежую пару."""
+    user.token_version = (user.token_version or 0) + 1
+    for rt in await db.scalars(select(RefreshToken).where(RefreshToken.user_id == user.id)):
+        await db.delete(rt)
+    from app.modules.auth import issue_tokens
+
+    tokens = issue_tokens(db, user)
+    await db.commit()
+    return tokens
+
+
+class DeleteIn(BaseModel):
+    password: str | None = None   # обязателен, если у аккаунта есть пароль
+
+
+@router.delete("/users/me")
+async def delete_me(data: DeleteIn, user: CurrentUser, db: DbDep):
+    """Удаление аккаунта: безвозвратно, каскадом уносит список, историю,
+    прогресс и уведомления. Если вход только через Google — пароль не нужен."""
+    if user.password_hash or user.legacy_hash:
+        from app.core.security import verify_legacy_password, verify_password
+
+        ok = (user.password_hash and verify_password(data.password or "", user.password_hash)) or (
+            user.legacy_hash and verify_legacy_password(
+                data.password or "", user.legacy_hash, user.legacy_salt)
+        )
+        if not ok:
+            raise ApiError("bad_password", "Введите пароль для подтверждения", 403)
+    await db.delete(user)
+    await db.commit()
+    return {"ok": True}
+
+
 class SettingsIn(BaseModel):
     appearance: dict | None = None
     cardSize: str | None = None
@@ -73,7 +148,7 @@ async def update_settings(data: SettingsIn, user: CurrentUser, db: DbDep):
     if data.appearance is not None:
         s.appearance = data.appearance
     if data.cardSize is not None:
-        s.card_size = data.card_size if data.cardSize else data.cardSize
+        s.card_size = data.cardSize or "m"
     if data.anim is not None:
         s.anim = data.anim
     if data.notify is not None:
@@ -87,7 +162,7 @@ async def update_settings(data: SettingsIn, user: CurrentUser, db: DbDep):
 def notif_public(n: Notification) -> dict:
     return {
         "id": n.id, "kind": n.kind, "title": n.title,
-        "body": n.body, "url": n.url, "read": n.is_read,
+        "body": n.body, "url": n.url, "read": n.is_read, "isRead": n.is_read,
         "createdAt": n.created_at.isoformat() if n.created_at else None,
     }
 
@@ -100,7 +175,11 @@ async def notifications(user: CurrentUser, db: DbDep, page: int = 1, limit: int 
         .order_by(Notification.created_at.desc())
         .offset((page - 1) * limit).limit(limit)
     )
-    return {"items": [notif_public(n) for n in rows]}
+    unread = await db.scalar(
+        select(func.count()).select_from(Notification).where(
+            Notification.user_id == user.id, Notification.is_read.is_(False))
+    )
+    return {"items": [notif_public(n) for n in rows], "unread": unread or 0, "page": page}
 
 
 @router.post("/users/me/notifications/read")

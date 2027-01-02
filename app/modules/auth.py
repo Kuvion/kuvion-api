@@ -81,8 +81,9 @@ def user_public(u: User) -> dict:
 
 
 def issue_tokens(db, user: User) -> dict:
-    access = make_access_token(user.id)
-    refresh = make_refresh_token(user.id)
+    ver = user.token_version or 0
+    access = make_access_token(user.id, ver)
+    refresh = make_refresh_token(user.id, ver)
     payload = decode_token(refresh, expected_kind="refresh")
     db.add(RefreshToken(
         user_id=user.id, jti=payload["jti"],

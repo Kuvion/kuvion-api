@@ -207,6 +207,8 @@ async def ensure_user_columns() -> None:
     cols = {
         "ban_reason": "VARCHAR(255)",
         "banned_until": "TIMESTAMP WITH TIME ZONE",
+        # «выйти со всех устройств»: токены с ver < token_version отклоняются
+        "token_version": "INTEGER NOT NULL DEFAULT 0",
     }
     if get_settings().is_postgres:
         async with get_engine().begin() as conn:

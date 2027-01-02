@@ -56,27 +56,30 @@ def verify_legacy_password(password: str, legacy_hash: str | None,
     return any(hmac.compare_digest(c, legacy_hash.lower()) for c in candidates)
 
 
-def _token(user_id: int, kind: str, ttl: timedelta, jti: str) -> str:
+def _token(user_id: int, kind: str, ttl: timedelta, jti: str, ver: int = 0) -> str:
     cfg = get_settings()
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "kind": kind,  # access | refresh
         "jti": jti,
+        "ver": ver,   # версия сессий: «выйти со всех устройств» поднимает
         "iat": int(now.timestamp()),
         "exp": int((now + ttl).timestamp()),
     }
     return jwt.encode(payload, cfg.secret_key, algorithm=ALGO)
 
 
-def make_access_token(user_id: int) -> str:
+def make_access_token(user_id: int, ver: int = 0) -> str:
     cfg = get_settings()
-    return _token(user_id, "access", timedelta(minutes=cfg.access_token_ttl_min), uuid.uuid4().hex)
+    return _token(user_id, "access", timedelta(minutes=cfg.access_token_ttl_min),
+                  uuid.uuid4().hex, ver)
 
 
-def make_refresh_token(user_id: int) -> str:
+def make_refresh_token(user_id: int, ver: int = 0) -> str:
     cfg = get_settings()
-    return _token(user_id, "refresh", timedelta(days=cfg.refresh_token_ttl_days), uuid.uuid4().hex)
+    return _token(user_id, "refresh", timedelta(days=cfg.refresh_token_ttl_days),
+                  uuid.uuid4().hex, ver)
 
 
 def decode_token(token: str, expected_kind: str | None = None) -> dict:

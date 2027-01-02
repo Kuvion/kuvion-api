@@ -1,7 +1,7 @@
 """Модели пользователей, настроек, уведомлений (модуль users)."""
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
@@ -23,6 +23,8 @@ class User(Base):
     display_name: Mapped[str | None] = mapped_column(String(64))
     avatar_url: Mapped[str | None] = mapped_column(Text)
     role: Mapped[str] = mapped_column(String(16), default="user")  # user | moderator | admin
+    # «выйти со всех устройств»: токены с ver < token_version отклоняются
+    token_version: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
     plus_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     # Причина/срок бана — для админ-панели (панель Kuvion/admin, /api/admin/*)

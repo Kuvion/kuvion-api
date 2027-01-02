@@ -13,7 +13,7 @@ from sqlalchemy import func, select
 from app.api.deps import CurrentUser, DbDep, OptionalUser
 from app.core.errors import ApiError
 from app.models.social import Comment, CommentLike, CommentReport
-from app.models.users import User
+from app.models.users import Notification, User
 
 router = APIRouter(tags=["comments"])
 
@@ -58,6 +58,23 @@ class ReportIn(BaseModel):
     note: str | None = Field(default=None, max_length=1000)
 
 
+def notify_target_url(kind: str, target_id: int, comment_id: int) -> str:
+    """Куда ведёт клик по уведомлению: страница цели + якорь на комментарий."""
+    if kind == "title":
+        return f"/title/?id={target_id}&cmt={comment_id}"
+    if kind == "person":
+        return f"/person/?id={target_id}"
+    if kind == "manga":
+        return "/manga/"
+    if kind == "collection":
+        return "/collections/"
+    return "/profile/"
+
+
+async def _notify(db, user_id: int, kind: str, title: str, body: str, url: str) -> None:
+    db.add(Notification(user_id=user_id, kind=kind, title=title, body=body, url=url))
+
+
 @router.post("/comments/{comment_id}/like")
 async def like_comment(comment_id: int, user: CurrentUser, db: DbDep):
     c = await db.get(Comment, comment_id)
@@ -72,6 +89,14 @@ async def like_comment(comment_id: int, user: CurrentUser, db: DbDep):
         db.add(CommentLike(user_id=user.id, comment_id=comment_id))
         c.likes = (c.likes or 0) + 1
         liked = True
+        # лайк — событие для автора комментария (не себе)
+        if c.user_id != user.id:
+            await _notify(
+                db, c.user_id, "like",
+                "Новый лайк",
+                f"{user.handle} оценил ваш комментарий",
+                notify_target_url(c.target_kind, c.target_id, c.id),
+            )
     await db.commit()
     return {"liked": liked, "likes": c.likes}
 
@@ -149,6 +174,15 @@ async def create_comment(kind: str, target_id: int, data: CommentIn,
     )
     db.add(c)
     await db.flush()
+    # ответ — событие для автора комментария-родителя (не себе)
+    if parent and parent.user_id != user.id:
+        snippet = (c.body[:80] + "…") if len(c.body) > 80 else c.body
+        await _notify(
+            db, parent.user_id, "reply",
+            f"{user.handle} ответил вам",
+            snippet,
+            notify_target_url(kind, target_id, c.id),
+        )
     item = comment_public(c, user)
     item["mine"] = True
     await db.commit()

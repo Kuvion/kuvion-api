@@ -27,6 +27,9 @@ async def get_user_from_token(db: AsyncSession, request: Request) -> User | None
     user = await db.get(User, user_id)
     if user is None or user.is_banned:
         raise ApiError("unauthorized", "Требуется вход", 401)
+    # «выйти со всех устройств»: токены старой версии сессий не действуют
+    if int(payload.get("ver", 0) or 0) < (user.token_version or 0):
+        raise ApiError("unauthorized", "Сессия завершена — войдите снова", 401)
     return user
 
 
