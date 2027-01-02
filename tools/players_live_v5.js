@@ -542,14 +542,21 @@
   }
 
   /* alloha понимает состояние в URL: ?episode=3&season=2&translation=66
-     (перевод — числом, без «t»). Домен theatre.stravers.live игнорирует
-     episode/season — меняем на рабочее зеркало sansa */
+     (перевод — числом, без «t»). Домен theatre.* игнорирует episode/season
+     — ведём на рабочее зеркало sansa.*. Домены агрегатора ротируются
+     (было theatre.stravers.live, стало theatre.standoffyc.com), поэтому
+     меняем по префиксу «theatre.», а не по точному домену.
+     Свою серию/сезон прописываем ВСЕГДА: раньше параметр пропускался, если
+     в ссылке агрегатора уже был episode=1 — из-за этого «Продолжить»
+     открывал не ту серию (работал только seek по времени). */
   function kbBuildUrl(srcId,url){
     if(srcId!=='alloha')return url;
     var u=String(url||'');
-    if(VW.ep&&!/(^|[?&])episode=/.test(u)){
-      if(u.indexOf('theatre.stravers.live')>=0)
-        u=u.replace('theatre.stravers.live','sansa.stravers.live');
+    u=u.replace(/^(https?:\/\/)theatre\./i,'$1sansa.');
+    if(VW.ep){
+      u=u.replace(/([?&])episode=[^&]*&?/i,'$1');
+      u=u.replace(/([?&])season=[^&]*&?/i,'$1');
+      u=u.replace(/[?&]&/,'?').replace(/[?&]$/,'');
       u+=(u.indexOf('?')<0?'?':'&')+'episode='+VW.ep;
       if(VW.season&&VW.season>1)u+='&season='+VW.season;
     }
