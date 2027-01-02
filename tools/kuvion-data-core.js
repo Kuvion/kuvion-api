@@ -1031,20 +1031,65 @@ function loadAssets(srcs,done){
   },true);
 })();
 
-/* ---------- битые картинки: глобальный фолбэк ----------
+/* ---------- битые картинки и заглушка Кинопоиска ----------
    Инлайновый onerror="imgDead(this)" выполняется в ГЛОБАЛЬНОЙ области —
    локальные imgDead в замыканиях страниц (part-колбэках) ему не видны:
    ReferenceError, и запасной постер из data-fb не подставлялся. Здесь —
    один общий вариант для всех страниц: сначала запасной адрес (data-fb),
-   затем прячем картинку — остаётся тёмная плашка карточки/слайда. */
+   затем НАША заглушка с логотипом (вместо пустой тёмной плашки).
+
+   Отдельный случай — Кинопоиск: когда постера у них больше нет, их CDN
+   отвечает не ошибкой, а 301 на собственную заглушку
+   st.kp.yandex.net/images/no-poster.gif (PNG 208×304). Это УСПЕШНАЯ
+   загрузка, onerror не срабатывает — ловим load (capture) и подменяем
+   такую картинку нашей. */
+var POSTER_FALLBACK='/assets/img/poster-fallback.png';
+function imgUseFallback(el){
+  if(!el||el.dataset.kuvFb)return;      /* уже подменяли — не зацикливаемся */
+  el.dataset.kuvFb='1';
+  el.classList.remove('img-dead');
+  el.style.visibility='';
+  el.src=POSTER_FALLBACK;
+}
+function isKpPlaceholder(el){
+  try{
+    if(!el||!el.complete||!el.naturalWidth)return false;
+    /* точный размер их no-poster.gif; страховка — no-poster в адресе */
+    if(el.naturalWidth===208&&el.naturalHeight===304)return true;
+    return /no-poster/i.test(String(el.currentSrc||el.src||''));
+  }catch(e){return false}
+}
 function imgDead(el){
   if(!el)return;
   var fb=el.dataset&&el.dataset.fb;
   if(fb){delete el.dataset.fb;el.src=fb;return;}
-  el.classList.add('img-dead');
-  el.style.visibility='hidden';   /* .img-dead есть не на всех страницах */
+  /* постерные контексты — наша заглушка; прочие картинки (кадры,
+     аватары) — как раньше прячем, чтобы не вставлять постер куда попало */
+  if(el.closest&&el.closest('.poster-wrap,.cw-wrap,.hero-slide,.tp-poster,.pv-media,.poster-card,.cw-card'))
+    imgUseFallback(el);
+  else{
+    el.classList.add('img-dead');
+    el.style.visibility='hidden';
+  }
 }
 window.imgDead=imgDead;
+/* успешная загрузка может оказаться заглушкой Кинопоиска */
+document.addEventListener('load',function(e){
+  var t=e.target;
+  if(t&&t.tagName==='IMG'&&isKpPlaceholder(t))imgUseFallback(t);
+},true);
+/* картинки, которые успели загрузиться до установки слушателя */
+function imgScanLoaded(){
+  try{
+    var imgs=document.images;
+    for(var i=0;i<imgs.length;i++){
+      if(imgs[i].complete&&isKpPlaceholder(imgs[i]))imgUseFallback(imgs[i]);
+    }
+  }catch(e){}
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',imgScanLoaded);
+else imgScanLoaded();
+window.addEventListener('load',imgScanLoaded);
 
 return {
   api:api,
