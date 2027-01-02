@@ -1,8 +1,21 @@
-/* Kuvion — слой данных v3.6: ТОЛЬКО боевой API KuvionData.
+/* Kuvion — слой данных v3.7: ТОЛЬКО боевой API KuvionData.
    Демо-данных на сайте больше нет (решение владельца): все данные
    приходят с бэкенда kuvion-api — пространства /api/v1/spaces/*,
    каталог /api/v1/titles, поиск /api/v1/search, комментарии
    /api/v1/comments/*, уведомления /api/v1/users/me/notifications.
+
+   v3.7 (самооживание — вкладка «через долгое время» оживает сама):
+   • стойкий кэш главных пространств (localStorage): если бэкенд
+     недоступен, страница НЕ пустая, а со свежесохранёнными данными
+     (как лента YouTube при обрыве сети) — статус-бар снизу честно
+     говорит «показаны сохранённые данные»;
+   • лесница boot-ретраев удлинена до ~10 минут (GitHub Pages
+     пересобирает api-url.json до нескольких минут — раньше за ~53 с
+     boot сдавался и страница оставалась пустой до ручного F5);
+   • когда сервер ожил: страница с onData-хуком (главная) дорисовывается
+     НА ЖИВО — без перезагрузки; остальные — сами аккуратно
+     перезагружаются (не сносим ввод, не чаще раза в 45 с);
+   • возврат на вкладку / появление сети — проба сразу, не ждём таймер.
 
    v3.6 (самолечение без F5 — рестарт бэкенда/смена туннеля):
    • boot-запросы пространств (start()) при сети/5xx повторяются с
@@ -323,7 +336,12 @@ function loadSpace(space,params,fresh){
     :call(space,params);
   return p.then(function(data){
     live=true;
-    if(ttl&&key)spaceCacheWrite(key,data);
+    /* «из запаса» (сохранённые данные или пустой скелет) в кэши не
+       пишем: сессионный SWR иначе раздавал бы пустоту 2 минуты, а
+       стойкий кэш затёр бы хорошие сохранённые данные пустышкой */
+    var fb=FALLBACK_SET&&data&&typeof data==='object'&&FALLBACK_SET.has(data);
+    if(ttl&&key&&!fb)spaceCacheWrite(key,data);
+    if(!fb)persistWrite(space,params,data);
     return data;
   },function(e){
     console.warn('[kuvion-data] «'+space+'»: бэкенд недоступен ('+((e&&e.message)||'сеть')+') — данных нет');
@@ -347,52 +365,352 @@ function loadSpace(space,params,fresh){
      перезагружает страницу — кэш вкладки прогрет, рисуется мгновенно.
      F5 пользователю нажимать не нужно; если он печатает в поле
      ввода — перезагрузка откладывается до следующей проверки. */
-var BOOT_RETRY_DELAYS=[1500,4000,8000,15000,25000];
+var BOOT_RETRY_DELAYS=[1500,4000,8000,15000,25000,40000,60000,60000,90000,90000,120000,120000,120000];   /* ~10 минут: Pages пересобирает api-url.json минуты */
 var BOOT_ACTIVE=false;      /* true внутри start(), пока boot идёт */
-var BOOT_TOASTED=false;      /* тост о поиске сервера — один на страницу */
+var BOOT_STATE={};          /* v3.7: ключ bootKey → состояние контроллера */
 
 function isNetError(e){
   /* сеть/таймаут/5xx — лечим повтором; 4xx (401 без входа и т.п.) — нет */
   return !e||!e.status||e.status>=500;
 }
 function bootDelay(ms){return new Promise(function(r){setTimeout(r,ms)})}
-function bootCall(space,params,attempt){
-  return call(space,params).catch(function(e){
-    if(!BOOT_ACTIVE||!isNetError(e))throw e;
-    if(attempt>=BOOT_RETRY_DELAYS.length)throw e;
-    if(!BOOT_TOASTED){
-      BOOT_TOASTED=true;
-      mylistToast('Ищем сервер Kuvion — данные появятся сами');
+
+/* ---------- v3.7: стойкий кэш пространств (localStorage) ----------
+   sessionStorage-кэш (v3.3) живёт одну вкладку. Этот — держит ПОСЛЕДНИЕ
+   УДАЧНЫЕ данные между сессиями: если бэкенд недоступен (туннель
+   перезапускается, Pages пересобирает адрес), страница рисует
+   сохранённые данные вместо пустоты, а фоном продолжает добиваться
+   свежих. Личные пространства (мой список/профиль/уведомления/настройки)
+   не храним: протухшие аккаунт-данные только путают. */
+var PERSIST_SPACES={home:1,title:1,catalog:1,colls:1,collections:1,collnew:1,schedule:1,manga:1,person:1};
+var PERSIST_PREFIX='kuvion_pst_';
+var PERSIST_MAX=6;          /* записей LRU */
+var PERSIST_BYTES=500000;   /* одна запись больше 500 КБ не храним */
+/* данные, отрисованные «из запаса» (сохранённый ответ или пустой
+   скелет после исчерпания ретраев): в кэши НЕ пишем — иначе пустота
+   затёрла бы хорошие сохранённые данные */
+var FALLBACK_SET=(typeof WeakSet==='function')?new WeakSet():null;
+function markFallback(d){
+  if(FALLBACK_SET&&d&&typeof d==='object')try{FALLBACK_SET.add(d)}catch(e){}
+}
+
+function persistSalt(){
+  /* разные аккаунты — разные кэши: домашняя страница и тайтлы
+     персональны (статусы, «продолжить просмотр») */
+  try{
+    var j=JSON.parse(localStorage.getItem('kuvion_auth')||'null');
+    if(j&&j.access){
+      var u=j.user;
+      return 'u'+(u&&u.handle!=null?String(u.handle):(u&&u.id!=null?String(u.id):''));
     }
-    return bootDelay(BOOT_RETRY_DELAYS[attempt]).then(function(){
-      /* туннель мог смениться: api-url.json перечитываем мимо кэша,
-         база в localStorage обновится и для следующих загрузок */
-      return refreshBase().then(function(){
-        return bootCall(space,params,attempt+1);
-      });
+  }catch(e){}
+  return 'g';
+}
+function persistKey(space,params){
+  if(!PERSIST_SPACES[space])return null;
+  var id=params&&params.id!=null?String(params.id):'';
+  return PERSIST_PREFIX+space+'_'+persistSalt()+'_'+id;
+}
+function persistRead(space,params){
+  var key=persistKey(space,params);
+  if(!key)return null;
+  try{
+    var j=JSON.parse(localStorage.getItem(key)||'null');
+    return (j&&j.ts&&j.d)?j:null;
+  }catch(e){return null}
+}
+function copyData(x){
+  return (typeof structuredClone==='function')?structuredClone(x):JSON.parse(JSON.stringify(x));
+}
+function persistWrite(space,params,data){
+  var key=persistKey(space,params);
+  if(!key)return;
+  try{
+    var raw=JSON.stringify({ts:Date.now(),d:data});
+    if(raw.length>PERSIST_BYTES)return;
+    localStorage.setItem(key,raw);
+  }catch(e){
+    /* квота — подрезаем старые записи и пробуем записать снова */
+    persistTrim(key,true);
+    try{localStorage.setItem(key,raw)}catch(e2){}
+  }
+  persistTrim(key,false);
+}
+function persistTrim(keep,aggressive){
+  try{
+    var seen=[];
+    for(var i=0;i<localStorage.length;i++){
+      var k=localStorage.key(i);
+      if(k&&k.indexOf(PERSIST_PREFIX)===0){
+        var ts=0;
+        try{ts=JSON.parse(localStorage.getItem(k)||'{}').ts||0}catch(e){}
+        seen.push({k:k,ts:ts});
+      }
+    }
+    seen.sort(function(a,b){return b.ts-a.ts});
+    var max=aggressive?Math.max(2,PERSIST_MAX-2):PERSIST_MAX;
+    for(var n=max;n<seen.length;n++)
+      try{localStorage.removeItem(seen[n].k)}catch(e){}
+  }catch(e){}
+}
+
+/* ---------- v3.7: onData — живое обновление страницы без F5 ----------
+   Страница, сумевшая перерисоваться по новым данным (главная),
+   регистрирует обработчик — тогда пробуждение после долгого простоя
+   происходит на живую: не перезагрузка, а повторный рендер. */
+var DATA_HOOKS={};
+function onData(space,fn){
+  if(typeof fn!=='function')return;
+  (DATA_HOOKS[space]=DATA_HOOKS[space]||[]).push(fn);
+}
+function fireHooks(space,data){
+  var hs=DATA_HOOKS[space];
+  if(!hs||!hs.length)return false;
+  for(var i=0;i<hs.length;i++){
+    try{hs[i](data)}catch(e){console.error('[kuvion-data] onData('+space+'):',e)}
+  }
+  return true;
+}
+
+/* ---------- v3.7: статус-бар соединения ----------
+   Пока идёт поиск сервера / показаны сохранённые данные — внизу по
+   центру висит честная неблокирующая плашка (как «нет сети» у YouTube).
+   Всё в try/catch: плашка — интерфейс, а не несущая конструкция. */
+var BAR=null,BAR_TEXT=null;
+function barEnsure(){
+  if(BAR&&BAR.parentNode)return BAR;
+  try{
+    BAR=document.createElement('div');
+    BAR.id='kuvConnBar';
+    BAR.setAttribute('role','status');
+    BAR.style.cssText='position:fixed;left:50%;bottom:18px;transform:translateX(-50%);'+
+      'z-index:96;display:flex;align-items:center;gap:10px;max-width:min(560px,92vw);'+
+      'margin:0;padding:10px 16px;border-radius:13px;color:#fff;font-size:13px;font-weight:500;'+
+      'line-height:1.35;font-family:var(--font-body,system-ui),sans-serif;white-space:nowrap;'+
+      'overflow:hidden;text-overflow:ellipsis;pointer-events:none;opacity:0;transition:opacity .3s;'+
+      'background:rgba(18,18,22,.92);backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);'+
+      'border:1px solid rgba(255,255,255,.14);box-shadow:0 16px 48px rgba(0,0,0,.7);'+
+      'text-overflow:ellipsis';
+    BAR.innerHTML='<i style="flex:none;width:14px;height:14px;border-radius:50%;'+
+      'border:2px solid rgba(255,255,255,.25);border-top-color:#fff;'+
+      'animation:kcb-rot .8s linear infinite"></i><span style="min-width:0"></span>';
+    BAR_TEXT=BAR.querySelector('span');
+    var st=document.createElement('style');
+    st.textContent='@keyframes kcb-rot{to{transform:rotate(360deg)}}';
+    document.head.appendChild(st);
+    document.body.appendChild(BAR);
+  }catch(e){BAR=null;return null}
+  return BAR;
+}
+function barText(msg){
+  var b=barEnsure();
+  if(!b)return;
+  try{
+    if(BAR_TEXT)BAR_TEXT.textContent=msg;
+    b.style.opacity='1';
+  }catch(e){}
+}
+function barHide(){
+  if(!BAR)return;
+  try{BAR.style.opacity='0'}catch(e){}
+}
+function fmtWhen(ts){
+  if(!ts)return'';
+  try{
+    var d=new Date(ts);
+    var hh=('0'+d.getHours()).slice(-2),mm=('0'+d.getMinutes()).slice(-2);
+    if(Date.now()-ts>=86400000)
+      return 'от '+d.getDate()+'.'+('0'+(d.getMonth()+1)).slice(-2)+', '+hh+':'+mm;
+    return 'в '+hh+':'+mm;
+  }catch(e){return''}
+}
+
+/* ---------- v3.7: деградация и пробуждение ----------
+   DEGRADED — пространства, отрисованные из сохранённых/пустых данных;
+   LADDERS — активные лесницы boot-ретраев (для мгновенной пробы при
+   возврате на вкладку); USER_TOUCHED — пользователь что-то нажимал
+   (тогда перезагружать страницу под ним нельзя). */
+var DEGRADED={};
+var LADDERS={};
+var USER_TOUCHED=false;
+document.addEventListener('pointerdown',function(){USER_TOUCHED=true},{once:true,passive:true});
+document.addEventListener('keydown',function(){USER_TOUCHED=true},{once:true,passive:true});
+function degradedAdd(bkey,entry){DEGRADED[bkey]=entry;barRefresh()}
+function degradedDel(bkey){delete DEGRADED[bkey];barRefresh()}
+function barRefresh(){
+  try{
+    var keys=Object.keys(DEGRADED);
+    if(!keys.length){barHide();return}
+    var anyEmpty=false,allDone=true,cachedTs=0;
+    keys.forEach(function(k){
+      var g=DEGRADED[k];
+      if(!g.cached)anyEmpty=true;
+      if(!g.done)allDone=false;
+      if(g.cached&&g.ts>cachedTs)cachedTs=g.ts;
     });
+    if(anyEmpty&&!allDone)barText('Связываемся с сервером Kuvion…');
+    else if(anyEmpty&&allDone)barText('Сервер Kuvion недоступен — страница оживёт сама');
+    else barText('Сервер не отвечает — показаны сохранённые данные ('+fmtWhen(cachedTs)+')');
+  }catch(e){}
+}
+function pokeLadders(){
+  /* возврат на вкладку / появление сети — пробуем СРАЗУ, не дожидаясь
+     очередного тика лесницы (в фоне браузер душит таймеры до раза
+     в минуту) */
+  var now=Date.now();
+  for(var k in LADDERS){
+    var L=LADDERS[k];
+    if(!L||!L.fire)continue;
+    if(now-(L.lastPoke||0)<3000)continue;
+    L.lastPoke=now;
+    try{L.fire()}catch(e){}
+  }
+}
+document.addEventListener('visibilitychange',function(){
+  if(document.visibilityState==='visible'){pokeLadders();barRefresh()}
+},{passive:true});
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function')
+  window.addEventListener('online',function(){pokeLadders();barRefresh()},{passive:true});
+
+function tryReload(){
+  /* аккуратная автоперезагрузка: не чаще раза в 45 с и не сносим ввод */
+  var el=null;
+  try{el=document.activeElement}catch(e){}
+  if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')&&el.value)return;
+  try{
+    var last=Number(sessionStorage.getItem('kuvion_auto_reload')||0);
+    if(Date.now()-last<45000)return;
+    sessionStorage.setItem('kuvion_auto_reload',String(Date.now()));
+  }catch(e2){}
+  try{location.reload()}catch(e3){}
+}
+
+/* ---------- v3.7: boot-контроллер ----------
+   Лесница попыток с нарастающей паузой (каждый раз перечитывая
+   api-url.json мимо кэшей). Первая неудача: если есть сохранённые
+   данные — отдаём их странице СРАЗУ и продолжаем добиваться свежих
+   фоном. Успех после деградации: onData-хук (живая перерисовка) либо
+   аккуратная автоперезагрузка. Исчерпание лесницы: пустой скелет +
+   воскреситель (health-пробы раз в 30 с). */
+function bootAfterFresh(space,params,st,data){
+  if(!st||!(st.cached||st.done))return;
+  if(fireHooks(space,data)){
+    mylistToast(st.done?'Соединение восстановлено':'Данные обновлены');
+    return;
+  }
+  /* хука нет: пустая страница — перезагружаем; с сохранёнными данными —
+     только если пользователь ещё ничего не трогал (иначе свежесть
+     доедет при следующей навигации) */
+  if(st.done||!USER_TOUCHED)tryReload();
+}
+function bootKeyOf(space,params){
+  return space+'|'+(params?new URLSearchParams(params).toString():'');
+}
+function bootCall(space,params,attempt0){
+  var bkey=bootKeyOf(space,params);
+  var st=BOOT_STATE[bkey]||(BOOT_STATE[bkey]={cached:false,done:false,fresh:false});
+  return new Promise(function(resolve){
+    var attempts=attempt0||0,resolved=false,inflight=false,timer=null;
+    function ladderStop(){
+      if(timer)clearTimeout(timer);
+      delete LADDERS[bkey];
+    }
+    function giveUp(){
+      ladderStop();
+      st.done=true;
+      resolveEmpty();
+      if(DEGRADED[bkey])DEGRADED[bkey].done=true;
+      barRefresh();
+      try{startResurrect()}catch(e){}
+    }
+    /* пустой скелет: отдаём отдельно, чтобы (а) пометить его как
+       «из запаса» — в кэши не пишем, (б) не подвесить промис, если
+       пространства вдруг нет в базе (код-ошибка) */
+    function resolveEmpty(){
+      if(resolved)return;
+      resolved=true;
+      var sk=null;
+      try{sk=page(space)}catch(e){}
+      markFallback(sk);
+      resolve(sk);
+    }
+    function attempt(){
+      if(inflight||st.fresh||st.done)return;
+      inflight=true;
+      call(space,params).then(function(data){
+        inflight=false;
+        if(st.fresh||st.done)return;
+        st.fresh=true;
+        ladderStop();
+        var wasDegraded=st.cached||st.done;
+        if(!resolved){resolved=true;resolve(data)}
+        /* успех (даже после неудач, но без деградации) — статус-бар гасим,
+           и только если страница стояла на сохранённых/пустых данных —
+           оживляем её (хук или аккуратная перезагрузка) */
+        degradedDel(bkey);
+        if(wasDegraded)bootAfterFresh(space,params,st,data);
+      },function(e){
+        inflight=false;
+        if(st.fresh||st.done)return;
+        if(!isNetError(e)){   /* 4xx — не лечим: пустой скелет, тихо */
+          ladderStop();
+          st.done=true;
+          resolveEmpty();
+          return;
+        }
+        if(!st.cached){
+          var cp=persistRead(space,params);
+          if(cp){
+            st.cached=true;
+            degradedAdd(bkey,{space:space,cached:true,ts:cp.ts,done:false});
+            if(!resolved){
+              resolved=true;
+              var d=copyData(cp.d);
+              markFallback(d);
+              resolve(d);
+            }
+          }else{
+            degradedAdd(bkey,{space:space,cached:false,ts:0,done:false});
+          }
+        }
+        if(attempts>=BOOT_RETRY_DELAYS.length){giveUp();return}
+        var delay=BOOT_RETRY_DELAYS[attempts++];
+        timer=setTimeout(function(){
+          /* туннель мог смениться: api-url.json перечитываем мимо кэша,
+             база в localStorage обновится и для следующих загрузок */
+          refreshBase().then(attempt,function(){attempt()});
+        },delay);
+      });
+    }
+    LADDERS[bkey]={fire:attempt,lastPoke:0};
+    attempt();
   });
 }
 
-/* ---------- «воскреситель»: сервер ожил — страница оживёт сама ---------- */
+/* ---------- «воскреситель»: сервер ожил — страница оживёт сама ----------
+   Работает для страниц, оставшихся ПУСТЫМИ (без сохранённых данных).
+   Страницы с сохранёнными данными в воскресителе не нуждаются:
+   их будит своя лесница (onData-хук или автоперезагрузка). */
 var RESURRECT_INTERVAL=30000;
 var RESURRECT_ACTIVE=false;
 function startResurrect(){
   if(RESURRECT_ACTIVE)return;
   RESURRECT_ACTIVE=true;
   var probe=function(){
+    /* если всё уже ожило само (лесницы доделали работу) — спим */
+    if(!Object.keys(DEGRADED).length)return;
     callApi('/api/v1/health').then(function(){
+      if(!Object.keys(DEGRADED).length)return;
+      /* страница только на сохранённых данных и пользователь активен —
+         перезагрузку не сносим: свежесть доедет при навигации;
+         пустая страница — перезагружаем всегда */
+      var anyEmpty=false;
+      for(var k in DEGRADED){if(!DEGRADED[k].cached){anyEmpty=true;break}}
+      if(!anyEmpty&&USER_TOUCHED)return;
       /* сервер жив, а страница стоит на пустых данных: перезагружаем
          сами (SWR-кэш уже прогрет — рисуется мгновенно). Не чаще раза
          в 45 с и не сносим ввод пользователя */
-      var el=document.activeElement;
-      if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')&&el.value)return;
-      try{
-        var last=Number(sessionStorage.getItem('kuvion_auto_reload')||0);
-        if(Date.now()-last<45000)return;
-        sessionStorage.setItem('kuvion_auto_reload',String(Date.now()));
-      }catch(e2){}
-      location.reload();
+      tryReload();
     },function(){/* ещё мёртв — ждём следующий тик */});
   };
   setInterval(probe,RESURRECT_INTERVAL);
@@ -734,8 +1052,14 @@ return {
      токеном авторизации: GET /api/v1/search, POST и т.д. Ошибки
      бэкенда прилетают как Error с понятным message. */
   request:callApi,
+  /* onData(space, fn) — v3.7: страница регистрирует обработчик живого
+     обновления; когда после долгого простоя сервер ожил и пришёл свежий
+     ответ (а страница уже нарисована из сохранённых данных), fn(data)
+     перерисовывает её на месте — без перезагрузки. Главная использует
+     это для hero/рядов/«продолжить просмотр». */
+  onData:onData,
   get mode(){return live?'live':'demo'},
-  version:'3.5 · история просмотров + filmPending персоны (канон в tools/)',
+  version:'3.7 · самооживание: сохранённые данные + живое обновление без F5',
   _db:{}
 };
 })();
